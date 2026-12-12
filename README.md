@@ -1,6 +1,6 @@
 # Migration Engine
 
-VMware → Proxmox migration orchestrator (**v2.2.2**): FastAPI dashboard and API plus a Redis-backed **worker** that runs the migration pipeline — disk import directly to the SCSI boot disk, then first-boot guest-agent checks.
+VMware → Proxmox migration orchestrator: FastAPI dashboard and API plus a Redis-backed **worker** that runs the migration pipeline — disk import directly to the SCSI boot disk, then first-boot guest-agent checks.
 
 ## Intended use
 
@@ -52,7 +52,7 @@ Open **http://127.0.0.1:8000/** and sign in with `ui.password`. The footer shows
 
 ## Docker
 
-**Container image (GHCR):** [`ghcr.io/robertlukan/migration-engine`](https://github.com/RobertLukan/migration-engine/pkgs/container/migration-engine) (published on each GitHub release).
+**Container image (GHCR):** [`ghcr.io/stackvolve/migration-engine`](https://github.com/Stackvolve/migration-engine/pkgs/container/migration-engine) (published on each GitHub release).
 
 See **[DOCKER.md](DOCKER.md)** for Compose (Redis + API + worker). Scale workers for more dequeue capacity, for example:
 
@@ -217,13 +217,17 @@ This repository is part of an open-source automation suite engineered to bring e
 
 | Lifecycle Phase | Project | Description |
 | :--- | :--- | :--- |
-| **1. Migrate (Day 0)** | [**migration-engine**](https://github.com/RobertLukan/migration-engine) *(this repo)* | VMware ESXi → Proxmox VE mass migration orchestrator (FastAPI + Redis worker queue, direct SCSI boot import, import-metadata firmware/resources, guest-agent checks). |
-| **2. Provision (Day 1)** | [**proxmox-guestos-customization**](https://github.com/RobertLukan/proxmox-guestos-customization) | VMware-style Windows template cloning, QGA-driven Sysprep, static/DHCP networking, AD domain join, and bulk VDI rollout sidecar. |
-| **3. Recover & Assure (Day 2)** | [**restore-engine**](https://github.com/RobertLukan/restore-engine) | Multi-cluster PBS → PVE disaster recovery orchestrator, automated isolated DR drills, QGA/HTTP assurance gates, and RTO compliance reporting. |
+| **1. Migrate (Day 0)** | [**migration-engine**](https://github.com/Stackvolve/migration-engine) *(this repo)* | VMware ESXi → Proxmox VE mass migration orchestrator (FastAPI + Redis worker queue, direct SCSI boot import, import-metadata firmware/resources, guest-agent checks). |
+| **2. Provision (Day 1)** | [**proxmox-guestos-customization**](https://github.com/Stackvolve/proxmox-guestos-customization) | VMware-style Windows template cloning, QGA-driven Sysprep, static/DHCP networking, AD domain join, and bulk VDI rollout sidecar. |
+| **3. Recover & Assure (Day 2)** | [**restore-engine**](https://github.com/Stackvolve/restore-engine) | Multi-cluster PBS → PVE disaster recovery orchestrator, automated isolated DR drills, QGA/HTTP assurance gates, and RTO compliance reporting. |
 | **4. Foundation (IaC)** | *PVE Infrastructure-as-Code (WIP)* | Declarative cluster state, SDN, Ceph/storage, and zero-drift configuration management *(Public preview coming soon)*. |
 
 ### Enterprise Architecture & Commercial Support
 
 Maintained by **Robert Lukan** — Founder & Principal Architect at **Stackvolve Systems Ltd**.  
 Planning a large-scale transition off VMware or legacy HCI toward open-source European digital sovereignty? We help organizations design, automate, and execute production Proxmox VE & Ceph migrations and NIS2-compliant DR architectures.  
-Connect via [**LinkedIn**](https://www.linkedin.com/in/robertlukan/) or reach out through [**Stackvolve Systems**](https://github.com/RobertLukan).
+Connect via [**LinkedIn**](https://www.linkedin.com/in/robertlukan/) or reach out through [**Stackvolve Systems**](https://github.com/Stackvolve).
+
+## License
+
+[MIT](LICENSE), © 2026 Stackvolve Systems Ltd.

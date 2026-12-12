@@ -571,7 +571,21 @@ if not _session_secret:
         "config.yaml must define ui.session_secret (random string) and ui.password (dashboard password)"
     )
 
-app = FastAPI(title="VMware → Proxmox migration orchestrator", version="2.2.2")
+_VERSION_FILE = Path(__file__).resolve().parent / "VERSION"
+
+
+def release_version() -> str:
+    """Release version: ``MIGRATION_ENGINE_VERSION`` if set, else the VERSION file."""
+    override = (os.environ.get("MIGRATION_ENGINE_VERSION") or "").strip()
+    if override:
+        return override
+    try:
+        return _VERSION_FILE.read_text(encoding="utf-8").strip() or "0.0.0"
+    except OSError:
+        return "0.0.0"
+
+
+app = FastAPI(title="VMware → Proxmox migration orchestrator", version=release_version())
 app.add_middleware(
     SessionMiddleware,
     secret_key=_session_secret,

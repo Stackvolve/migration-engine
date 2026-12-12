@@ -3,7 +3,11 @@
 
 FROM python:3.12-slim-bookworm
 
-ARG MIGRATION_ENGINE_VERSION=2.2.2
+LABEL org.opencontainers.image.source=https://github.com/Stackvolve/migration-engine \
+      org.opencontainers.image.licenses=MIT
+
+# Empty: the app reads VERSION. Release builds pass the tag as a build arg.
+ARG MIGRATION_ENGINE_VERSION=
 ARG MIGRATION_ENGINE_GIT_REVISION=unknown
 
 ENV PYTHONUNBUFFERED=1 \
@@ -22,7 +26,7 @@ RUN apt-get update \
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY main.py worker.py ui.py states.py pve_safety.py config_validate.py ./
+COPY main.py worker.py ui.py states.py pve_safety.py config_validate.py VERSION ./
 COPY static/ ./static/
 COPY config.docker.example.yaml /app/config.docker.yaml
 
