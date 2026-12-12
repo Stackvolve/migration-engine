@@ -9,7 +9,9 @@ from __future__ import annotations
 
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from login_security import is_password_hash
 
 # Text that marks a value copied from an example config. Example values are
 # public, so a session secret built from one lets anyone forge a login cookie.
@@ -24,7 +26,9 @@ def is_placeholder(value: str) -> bool:
 class UiConfig(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
-    password: str = Field(min_length=1, description="Dashboard login password")
+    password: str = Field(default="", description="Dashboard password in plain text (prefer password_hash)")
+    password_hash: str = Field(default="", description="scrypt hash from scripts/hash-password.py")
+    secure_cookie: bool = Field(default=False, description="Mark the session cookie Secure (HTTPS only)")
     session_secret: str = Field(
         min_length=16,
         max_length=4096,
@@ -47,6 +51,19 @@ class UiConfig(BaseModel):
         if is_placeholder(value):
             raise ValueError("ui.password is still a placeholder from the example config; set your own password")
         return value
+
+    @field_validator("password_hash")
+    @classmethod
+    def _hash_well_formed(cls, value: str) -> str:
+        if value.strip() and not is_password_hash(value):
+            raise ValueError("ui.password_hash is not a valid hash; generate one with: python scripts/hash-password.py")
+        return value.strip()
+
+    @model_validator(mode="after")
+    def _has_a_password(self) -> "UiConfig":
+        if not self.password and not self.password_hash:
+            raise ValueError("set ui.password_hash (python scripts/hash-password.py) or ui.password")
+        return self
 
 
 class RedisConfig(BaseModel):
