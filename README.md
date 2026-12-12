@@ -39,7 +39,7 @@ python3 -m venv .venv
 source .venv/bin/activate   # Windows: .venv\Scripts\activate
 pip install -r requirements.txt -r requirements-dev.txt
 cp config.docker.example.yaml config.yaml   # or start from your own file
-# Edit config.yaml: ui.password, ui.session_secret (>=16 chars), redis.url, proxmox.*, etc.
+# Edit config.yaml: ui.password, ui.session_secret (>=16 random chars; example placeholders are refused at startup), redis.url, proxmox.*, etc.
 
 # Terminal 1 - API + static UI (adjust host/port as needed)
 uvicorn main:app --host 0.0.0.0 --port 8000
