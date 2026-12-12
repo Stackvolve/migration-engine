@@ -151,6 +151,68 @@ class ProxmoxTestOverrides(BaseModel):
 router = APIRouter(tags=["ui"])
 
 
+def same_endpoint(prior: dict[str, Any] | None, host: Any, port: Any, default_port: int) -> bool:
+    """True when ``host``/``port`` name the endpoint ``prior`` was saved for."""
+    if not prior:
+        return False
+    old_host = str(prior.get("host") or "").strip().lower()
+    new_host = str(host or "").strip().lower()
+    if not old_host or old_host != new_host:
+        return False
+    try:
+        return int(prior.get("port") or default_port) == int(port or default_port)
+    except (TypeError, ValueError):
+        return False
+
+
+def resolve_secrets(
+    prior: dict[str, Any],
+    sent: dict[str, Any],
+    fields: tuple[str, ...],
+    *,
+    same_target: bool,
+    label: str,
+) -> dict[str, str]:
+    """Return the secret values to use for a vCenter or Proxmox entry.
+
+    A secret left out of the request (or sent as the mask) means "keep the
+    saved one", but only while the entry still points at the same host and
+    port. A saved secret is never sent to a different host: when the endpoint
+    changed, saved secrets are dropped, and if that would drop a saved secret
+    with no new value sent at all, the request is refused so the operator
+    enters the credentials again. An explicit empty string clears a secret.
+    """
+    out: dict[str, str] = {}
+    sent_any = False
+    dropped = False
+    for field in fields:
+        value = sent.get(field)
+        if value is not None and value != MASK:
+            out[field] = str(value)
+            sent_any = True
+            continue
+        saved = str(prior.get(field) or "")
+        if same_target:
+            out[field] = saved
+        else:
+            out[field] = ""
+            dropped = dropped or bool(saved.strip())
+    if dropped and not sent_any:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"{label}: the host changed, so enter the credentials again. "
+                "Saved secrets are only reused for the same host and port."
+            ),
+        )
+    return out
+
+
+def _target(prior: dict[str, Any], patch: dict[str, Any], key: str) -> Any:
+    value = patch.get(key)
+    return prior.get(key) if value is None else value
+
+
 SESSION_CREDENTIALS_VERIFIED = "credentials_verified"
 
 
@@ -324,29 +386,32 @@ def put_credentials(body: CredentialsPut) -> dict[str, str]:
     if body.vmware is not None:
         vm = cfg.setdefault("vmware", {})
         patch = body.vmware.model_dump(exclude_unset=True)
-        if "password" in patch:
-            if patch["password"] == MASK:
-                del patch["password"]
-            elif patch["password"] == "":
-                vm["password"] = ""
-            else:
-                vm["password"] = patch["password"]
-            del patch["password"]
+        prior = dict(vm)
+        kept = resolve_secrets(
+            prior,
+            patch,
+            ("password",),
+            same_target=same_endpoint(prior, _target(prior, patch, "host"), _target(prior, patch, "port"), 443),
+            label="vCenter",
+        )
+        patch.pop("password", None)
         vm.update(patch)
+        vm["password"] = kept["password"]
     if body.proxmox is not None:
         px = cfg.setdefault("proxmox", {})
         patch = body.proxmox.model_dump(exclude_unset=True)
-        for secret_key in ("api_token_secret", "password"):
-            if secret_key in patch:
-                val = patch[secret_key]
-                if val == MASK:
-                    pass
-                elif val == "":
-                    px[secret_key] = ""
-                else:
-                    px[secret_key] = val
-                del patch[secret_key]
+        prior = dict(px)
+        kept = resolve_secrets(
+            prior,
+            patch,
+            ("api_token_secret", "password"),
+            same_target=same_endpoint(prior, _target(prior, patch, "host"), _target(prior, patch, "port"), 8006),
+            label="Proxmox VE",
+        )
+        for secret_key in kept:
+            patch.pop(secret_key, None)
         px.update(patch)
+        px.update(kept)
     save_yaml(cfg)
     return {"ok": "true"}
 
@@ -1101,24 +1166,44 @@ def enumerate_guests_from_pve_esxi(cfg: dict[str, Any], node: str | None) -> lis
     return out
 
 
-def _merge_vmware(base: dict[str, Any], over: VMwareTestOverrides | None) -> dict[str, Any]:
+def _merge_test_overrides(
+    base: dict[str, Any],
+    over: BaseModel | None,
+    secret_fields: tuple[str, ...],
+    default_port: int,
+    label: str,
+) -> dict[str, Any]:
+    """Apply connection-test form overrides without leaking saved secrets.
+
+    Saved secrets are only used when the test targets the saved host and port;
+    see :func:`resolve_secrets`.
+    """
     m = copy.deepcopy(base)
     if not over:
         return m
-    for k, v in over.model_dump(exclude_unset=True).items():
-        if v is not None:
-            m[k] = v
+    data = over.model_dump(exclude_unset=True)
+    for k, v in data.items():
+        if k in secret_fields or v is None:
+            continue
+        m[k] = v
+    m.update(
+        resolve_secrets(
+            base,
+            data,
+            secret_fields,
+            same_target=same_endpoint(base, m.get("host"), m.get("port"), default_port),
+            label=label,
+        )
+    )
     return m
+
+
+def _merge_vmware(base: dict[str, Any], over: VMwareTestOverrides | None) -> dict[str, Any]:
+    return _merge_test_overrides(base, over, ("password",), 443, "vCenter")
 
 
 def _merge_proxmox(base: dict[str, Any], over: ProxmoxTestOverrides | None) -> dict[str, Any]:
-    m = copy.deepcopy(base)
-    if not over:
-        return m
-    for k, v in over.model_dump(exclude_unset=True).items():
-        if v is not None:
-            m[k] = v
-    return m
+    return _merge_test_overrides(base, over, ("api_token_secret", "password"), 8006, "Proxmox VE")
 
 
 def _normalize_firmware_hint(raw: str | None) -> str:

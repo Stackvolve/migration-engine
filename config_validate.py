@@ -9,7 +9,16 @@ from __future__ import annotations
 
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+# Text that marks a value copied from an example config. Example values are
+# public, so a session secret built from one lets anyone forge a login cookie.
+_PLACEHOLDER_MARKERS = ("change-me", "changeme", "change_me", "replace-me", "example")
+
+
+def is_placeholder(value: str) -> bool:
+    lowered = (value or "").strip().lower()
+    return any(marker in lowered for marker in _PLACEHOLDER_MARKERS)
 
 
 class UiConfig(BaseModel):
@@ -21,6 +30,23 @@ class UiConfig(BaseModel):
         max_length=4096,
         description="Secret for signed browser sessions (use a long random string)",
     )
+
+    @field_validator("session_secret")
+    @classmethod
+    def _secret_not_placeholder(cls, value: str) -> str:
+        if is_placeholder(value):
+            raise ValueError(
+                "ui.session_secret is still a placeholder from the example config; set a unique "
+                'random value, e.g. python -c "import secrets; print(secrets.token_urlsafe(48))"'
+            )
+        return value
+
+    @field_validator("password")
+    @classmethod
+    def _password_not_placeholder(cls, value: str) -> str:
+        if is_placeholder(value):
+            raise ValueError("ui.password is still a placeholder from the example config; set your own password")
+        return value
 
 
 class RedisConfig(BaseModel):
