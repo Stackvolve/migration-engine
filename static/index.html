@@ -647,14 +647,14 @@
               <li><strong>Migrate</strong> — Per-VM Proxmox VMID allocation, node, storage, per-VM memory/cores (prefilled from PVE VMX import-metadata) and VLAN (operator-set), optional QEMU CPU preset, firmware mode (importer-resolved or per-VM override for UEFI/SeaBIOS, Windows/Linux, vTPM).</li>
               <li><strong>Migrations</strong> — Redis-backed states; list with progress bar; <strong>VMware / import queue</strong> (API host, import path, shared permit bucket for parallelism); <strong>Details</strong> (timeline, error, log tail with auto-refresh, copy diagnostics); <strong>Logs</strong> modal; <strong>Stop</strong>; <strong>bulk cancel</strong> for PENDING; polling slows when the browser tab is hidden.</li>
               <li><strong>Settings</strong> — Load/save <code>config.yaml</code> sections with masked secrets; test Proxmox and VMware connections.</li>
-              <li><strong>Services strip</strong> — <code>GET /health</code>: config + Redis + Proxmox (required); VMware (optional, warning not red).</li>
+              <li><strong>Services strip</strong> — <code>GET /health</code>: config + Redis + Proxmox (required); VMware (optional, warning not red). Without a session it reports Redis only.</li>
             </ul>
 
             <h4 id="help-features-technical">API, worker, safety &amp; deployment</h4>
             <ul>
               <li><strong>Safety</strong> — Optional <code>proxmox.safety</code> envelope (VMID range, storage allowlist, scratch purge naming) enforced on enqueue/worker.</li>
               <li><strong>Worker pipeline</strong> — ESXi/NFS import-from to <code>scsi0</code>, firmware devices (EFI / vTPM when applicable), then guest-agent reachability checks.</li>
-              <li><strong>REST</strong> — Authenticated <code>/jobs</code>, <code>/vms</code>, <code>/migration-defaults</code>, etc.; public <code>/health</code> and <code>/version</code>.</li>
+              <li><strong>REST</strong> — Authenticated <code>/jobs</code>, <code>/vms</code>, <code>/migration-defaults</code>, etc.; public <code>/version</code> and <code>/health</code> (Redis only without a session); <code>/docs</code> needs sign-in.</li>
               <li><strong>Deploy</strong> — Docker Compose stack documented (API + worker + optional Redis); nginx reverse-proxy notes.</li>
             </ul>
 
@@ -706,8 +706,8 @@
             <ul>
               <li><strong>Exposure</strong> — Prefer private network or VPN; put the UI behind <strong>TLS</strong> (e.g. nginx). This tool drives Proxmox; treat it as <strong>admin-tier</strong>.</li>
               <li><strong>Secrets</strong> — <code>config.yaml</code> holds passwords and API tokens; restrict file permissions and backups. <strong>Redis</strong> holds job state and logs; use ACLs, auth, and a dedicated DB index; protect Redis dumps.</li>
-              <li><strong>Sessions</strong> — Single shared dashboard password; session cookie flags depend on app settings — see <code>SessionMiddleware</code> in code. Consider login rate limiting at nginx for internet-facing installs.</li>
-              <li><strong>Public endpoints</strong> — <code>GET /health</code> and <code>GET /version</code> need no login; they can reveal coarse dependency status — restrict by network if that matters.</li>
+              <li><strong>Sessions</strong> — Single shared dashboard password; store it as <code>ui.password_hash</code> (<code>python scripts/hash-password.py</code>). 10 failed sign-ins in 5 minutes from one address are refused for a while. Set <code>ui.secure_cookie: true</code> behind HTTPS.</li>
+              <li><strong>Public endpoints</strong> — <code>GET /version</code> and <code>GET /health</code> need no login; without a session <code>/health</code> reports Redis reachability only.</li>
               <li><strong>Infrastructure accounts</strong> — Use <strong>least privilege</strong> Proxmox tokens and VMware roles; keep <code>proxmox.safety</code> aligned with what those accounts may touch.</li>
             </ul>
 
@@ -961,8 +961,8 @@
       </div>
 
       <p class="hint">
-        REST API (jobs, vms) uses the same session cookie after sign-in. <code>GET /health</code> and
-        <code>GET /version</code> stay public.
+        REST API (jobs, vms) uses the same session cookie after sign-in. <code>GET /version</code> and
+        a Redis-only <code>GET /health</code> stay public.
       </p>
       </div>
     </main>
@@ -1083,7 +1083,7 @@
       try {
         const r = await fetch("/health", {
           method: "GET",
-          credentials: "omit",
+          credentials: "same-origin",
           headers: { Accept: "application/json" },
         });
         const data = await r.json().catch(() => null);

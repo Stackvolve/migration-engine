@@ -9,6 +9,9 @@ import json
 import hashlib
 import os
 import uuid
+import sys
+import time
+import threading
 from collections import defaultdict
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -18,7 +21,7 @@ from typing import Any, Iterator, Literal
 
 import redis
 import yaml
-from fastapi import APIRouter, Depends, FastAPI, HTTPException
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -585,12 +588,28 @@ def release_version() -> str:
         return "0.0.0"
 
 
-app = FastAPI(title="VMware → Proxmox migration orchestrator", version=release_version())
+if not str(_ui.get("password_hash") or "").strip() and str(_ui.get("password") or "").strip():
+    print(
+        "migration-engine: warning: ui.password is stored in plain text; replace it with "
+        "ui.password_hash (python scripts/hash-password.py)",
+        file=sys.stderr,
+    )
+
+# The OpenAPI schema lists every route; serve it (and the docs pages) only to
+# signed-in users. See the /openapi.json and /docs routes below.
+app = FastAPI(
+    title="VMware → Proxmox migration orchestrator",
+    version=release_version(),
+    docs_url=None,
+    redoc_url=None,
+    openapi_url=None,
+)
 app.add_middleware(
     SessionMiddleware,
     secret_key=_session_secret,
     same_site="lax",
-    https_only=False,
+    # ui.secure_cookie: true when the UI is served over HTTPS (reverse proxy).
+    https_only=bool(_ui.get("secure_cookie", False)),
     max_age=14 * 24 * 3600,
 )
 
@@ -1851,13 +1870,66 @@ def _job_record_for_api(cfg: dict[str, Any], data: dict[str, str]) -> JobRecord:
     return rec.model_copy(update=_job_parallelism_api_fields(cfg, data, rec))
 
 
+_HEALTH_CACHE_TTL_SEC = 15.0
+_health_cache: dict[str, Any] = {"at": 0.0, "body": None}
+_health_lock = threading.Lock()
+
+
+def _reset_health_cache() -> None:
+    with _health_lock:
+        _health_cache.update(at=0.0, body=None)
+
+
 @app.get("/health")
-def health() -> JSONResponse:
+def health(request: Request) -> JSONResponse:
     """
-    Liveness / dependency check for the UI, Docker HEALTHCHECK, and load balancers.
-    Returns **503** if config, Redis, or **Proxmox** is unhealthy.
-    **VMware** is optional: reported in ``components`` but never causes 503.
+    Liveness for everyone; dependency checks only for signed-in callers.
+
+    Anonymous callers (Docker HEALTHCHECK, load balancers) get Redis
+    reachability only, so the endpoint cannot be used to make the engine log
+    in to vCenter or Proxmox, or to read error details. A signed-in session
+    gets the full report (config, Redis, Proxmox required; VMware optional),
+    cached for a few seconds.
     """
+    try:
+        require_ui_session(request)
+    except HTTPException:
+        try:
+            redis_client().ping()
+            redis_ok = True
+        except Exception:
+            redis_ok = False
+        return JSONResponse(
+            status_code=200 if redis_ok else 503,
+            content={
+                "status": "ok" if redis_ok else "degraded",
+                "components": {"redis": {"ok": redis_ok, "detail": "reachable" if redis_ok else "unreachable"}},
+                "detail": "sign in for component details",
+            },
+        )
+    with _health_lock:
+        now = time.monotonic()
+        body = _health_cache["body"]
+        if body is None or now - _health_cache["at"] >= _HEALTH_CACHE_TTL_SEC:
+            body = _full_health()
+            _health_cache.update(at=now, body=body)
+    return JSONResponse(status_code=200 if body["status"] == "ok" else 503, content=body)
+
+
+@app.get("/openapi.json", include_in_schema=False, dependencies=[Depends(require_ui_session)])
+def openapi_schema() -> JSONResponse:
+    return JSONResponse(app.openapi())
+
+
+@app.get("/docs", include_in_schema=False, dependencies=[Depends(require_ui_session)])
+def api_docs() -> Any:
+    from fastapi.openapi.docs import get_swagger_ui_html
+
+    return get_swagger_ui_html(openapi_url="/openapi.json", title="Migration Engine API")
+
+
+def _full_health() -> dict[str, Any]:
+    """Config, Redis, Proxmox (required) and VMware (optional) checks."""
     components: dict[str, dict[str, Any]] = {}
     ok_all = True
     cfg: dict[str, Any] | None = None
@@ -1895,11 +1967,10 @@ def health() -> JSONResponse:
             "optional": True,
         }
 
-    body: dict[str, Any] = {
+    return {
         "status": "ok" if ok_all else "degraded",
         "components": components,
     }
-    return JSONResponse(status_code=200 if ok_all else 503, content=body)
 
 
 @app.get("/version")

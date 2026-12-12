@@ -4,6 +4,10 @@
 ui:
   password: "change-me-dashboard"
   session_secret: "change-me-use-a-long-random-string-at-least-32-chars"
+  # Preferred over ui.password: python scripts/hash-password.py
+  # password_hash: "scrypt$..."
+  # Set true when the UI is served over HTTPS (reverse proxy).
+  secure_cookie: false
 vmware:
   host: "10.0.0.1"
   port: 443

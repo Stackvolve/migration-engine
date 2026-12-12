@@ -4,7 +4,7 @@ Run the migration UI/API **behind nginx** when you already terminate HTTPS on ng
 
 The FastAPI app listens on **port 8000** by default (`uvicorn` / Docker `compose` publish). nginx should **proxy HTTP** to that upstream; the browser talks **HTTPS** to nginx only.
 
-**Unauthenticated paths** (safe to pass through the same `location /`): **`GET /health`**, **`GET /version`**, **`GET /`** (dashboard HTML). Everything under **`/jobs`**, **`/api/`**, etc. expects the session cookie after login.
+**Unauthenticated paths** (safe to pass through the same `location /`): **`GET /health`** (Redis only unless signed in), **`GET /version`**, **`GET /`** (dashboard HTML). With TLS at nginx, set `ui.secure_cookie: true`. The app's login throttle sees nginx's address as the client, so all users share one failure budget; add `limit_req` at nginx if you need per-client limits. Everything under **`/jobs`**, **`/api/`**, etc. expects the session cookie after login.
 
 ---
 

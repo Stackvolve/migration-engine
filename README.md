@@ -39,7 +39,7 @@ python3 -m venv .venv
 source .venv/bin/activate   # Windows: .venv\Scripts\activate
 pip install -r requirements.txt -r requirements-dev.txt
 cp config.docker.example.yaml config.yaml   # or start from your own file
-# Edit config.yaml: ui.password, ui.session_secret (>=16 random chars; example placeholders are refused at startup), redis.url, proxmox.*, etc.
+# Edit config.yaml: ui.password_hash (python scripts/hash-password.py) or ui.password, ui.session_secret (>=16 random chars; example placeholders are refused at startup), ui.secure_cookie behind HTTPS, redis.url, proxmox.*, etc.
 
 # Terminal 1 - API + static UI (adjust host/port as needed)
 uvicorn main:app --host 0.0.0.0 --port 8000
@@ -48,7 +48,7 @@ uvicorn main:app --host 0.0.0.0 --port 8000
 python worker.py
 ```
 
-Open **http://127.0.0.1:8000/** and sign in with `ui.password`. The footer shows **version** (and optional **build** id from `MIGRATION_ENGINE_GIT_REVISION`). Public JSON: `GET /version`, `GET /health`.
+Open **http://127.0.0.1:8000/** and sign in with `ui.password`. The footer shows **version** (and optional **build** id from `MIGRATION_ENGINE_GIT_REVISION`). Public JSON: `GET /version`, and `GET /health` (Redis only without a session; config, Proxmox and VMware checks when signed in). `/docs` needs sign-in. Ten failed sign-ins within five minutes from one address get **429** for a while.
 
 ## Docker
 

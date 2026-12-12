@@ -7,6 +7,19 @@ import pytest
 from starlette.testclient import TestClient
 
 
+@pytest.fixture(autouse=True)
+def _fresh_health_cache(main_module: Any) -> None:
+    main_module._reset_health_cache()
+    yield
+    main_module._reset_health_cache()
+
+
+def _signed_in(main_module: Any) -> TestClient:
+    client = TestClient(main_module.app)
+    assert client.post("/api/auth/login", json={"password": "test-dashboard-secret"}).status_code == 200
+    return client
+
+
 def test_health_ok(monkeypatch: pytest.MonkeyPatch, main_module: Any, ui_module: Any) -> None:
     cfg = {"redis": {"url": "redis://unused:6379/0", "job_key_prefix": "x:"}}
 
@@ -22,7 +35,7 @@ def test_health_ok(monkeypatch: pytest.MonkeyPatch, main_module: Any, ui_module:
         lambda c: {"ok": True, "detail": "not configured (optional)", "optional": True},
     )
 
-    client = TestClient(main_module.app)
+    client = _signed_in(main_module)
     r = client.get("/health")
     assert r.status_code == 200
     body = r.json()
@@ -52,7 +65,7 @@ def test_health_degraded_when_redis_fails(monkeypatch: pytest.MonkeyPatch, main_
         lambda c: {"ok": True, "detail": "optional", "optional": True},
     )
 
-    client = TestClient(main_module.app)
+    client = _signed_in(main_module)
     r = client.get("/health")
     assert r.status_code == 503
     assert r.json()["status"] == "degraded"
@@ -71,7 +84,7 @@ def test_health_vmware_optional_failure_still_200(monkeypatch: pytest.MonkeyPatc
         lambda c: {"ok": False, "detail": "vCenter down", "optional": True},
     )
 
-    client = TestClient(main_module.app)
+    client = _signed_in(main_module)
     r = client.get("/health")
     assert r.status_code == 200
     assert r.json()["components"]["vmware"]["ok"] is False
