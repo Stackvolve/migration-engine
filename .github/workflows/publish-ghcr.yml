@@ -6,16 +6,15 @@ on:
   workflow_dispatch:
     inputs:
       ref:
-        description: Git ref to build (tag recommended, e.g. v2.2.2)
+        description: Git ref to build (a release tag, e.g. v1.2.3)
         required: true
-        default: v2.2.2
 
 permissions:
   contents: read
   packages: write
 
 env:
-  IMAGE: ghcr.io/robertlukan/migration-engine
+  IMAGE: ghcr.io/stackvolve/migration-engine
 
 jobs:
   publish:

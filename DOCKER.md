@@ -2,7 +2,7 @@
 
 Stack: **Redis**, **FastAPI UI + API**, **migration worker**. All three talk only on the internal Docker network except port **8000** published for the browser.
 
-**Published images:** each GitHub release builds and pushes [`ghcr.io/robertlukan/migration-engine`](https://github.com/RobertLukan/migration-engine/pkgs/container/migration-engine) (`:VERSION` and `:latest`, `linux/amd64`).
+**Published images:** each GitHub release builds and pushes [`ghcr.io/stackvolve/migration-engine`](https://github.com/Stackvolve/migration-engine/pkgs/container/migration-engine) (`:VERSION` and `:latest`, `linux/amd64`). Images up to 2.2.2 were published under `ghcr.io/robertlukan/migration-engine`.
 
 ## Apple Silicon (M1/M2/M3) → Intel / AMD64 servers
 

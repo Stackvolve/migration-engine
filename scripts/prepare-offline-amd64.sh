@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-VERSION="${MIGRATION_ENGINE_VERSION:-2.2.2}"
+VERSION="${MIGRATION_ENGINE_VERSION:-$(cat "$ROOT/VERSION")}"
 REV="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
 DIST="$ROOT/dist-offline"
 BUNDLE="$DIST/migration-bundle-amd64.tar"
@@ -12,10 +12,10 @@ PKG="$DIST/migration-engine-offline-v${VERSION}-amd64.tar.gz"
 
 mkdir -p "$DIST"
 
-echo "==> Pulling ghcr.io/robertlukan/migration-engine:${VERSION} (linux/amd64)"
-if docker pull --platform linux/amd64 "ghcr.io/robertlukan/migration-engine:${VERSION}"; then
-  docker tag "ghcr.io/robertlukan/migration-engine:${VERSION}" migration-engine:latest
-  docker tag "ghcr.io/robertlukan/migration-engine:${VERSION}" "migration-engine:${VERSION}"
+echo "==> Pulling ghcr.io/stackvolve/migration-engine:${VERSION} (linux/amd64)"
+if docker pull --platform linux/amd64 "ghcr.io/stackvolve/migration-engine:${VERSION}"; then
+  docker tag "ghcr.io/stackvolve/migration-engine:${VERSION}" migration-engine:latest
+  docker tag "ghcr.io/stackvolve/migration-engine:${VERSION}" "migration-engine:${VERSION}"
 else
   echo "==> GHCR pull failed; building locally (linux/amd64 via compose platform)"
   docker compose build \
