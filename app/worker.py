@@ -2,9 +2,12 @@
 Redis-driven migration worker: Proxmox import directly to SCSI boot disk, first-boot guest-agent check.
 Process **SIGTERM** / **SIGINT**: stop dequeuing, re-queue a popped job if not yet started, then drain the thread pool.
 
-v2.0+: concurrent imports across worker threads / replicas are limited per **Proxmox ESXi storage id**
-(``max_concurrent_imports_per_esxi_storage``, Redis token pools) so one ESXi datastore is not overloaded.
-Roll back to v1.x images/code for the previous in-process global semaphore behaviour.
+Concurrent imports across worker threads / replicas are limited per **Proxmox ESXi storage id**
+(``max_concurrent_imports_per_esxi_storage``) so one ESXi datastore is not overloaded. Permits are
+leases in the SQL store that the worker renews, so a crashed worker's permit frees itself.
+
+A worker claims each job it runs and renews its claims while alive. Jobs whose claim lapsed (their
+worker crashed or was killed) are handled by ``recover_interrupted_jobs`` (``worker.on_restart``).
 """
 
 from __future__ import annotations
@@ -18,6 +21,7 @@ import sys
 import threading
 import time
 import traceback
+import uuid
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from datetime import datetime, timezone
 from pathlib import Path
@@ -44,6 +48,9 @@ logging.basicConfig(
     stream=sys.stdout,
 )
 log = logging.getLogger("migration-worker")
+
+# This process's id for job claims and import permits.
+WORKER_ID = f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
 
 
 class MigrationAborted(Exception):
@@ -336,73 +343,49 @@ def resolve_esxi_import_permit_bucket(cfg: dict[str, Any], vmdk_path: str) -> st
     return apply_esxi_import_permit_bucket_override(cfg, esxi_import_concurrency_bucket(vmdk_path))
 
 
-def _import_permit_redis_keys(cfg: dict[str, Any], bucket: str) -> tuple[str, str, str]:
-    wcfg = cfg.get("worker") or {}
-    base = (wcfg.get("import_permit_prefix") or "migration:import_permit:").strip()
-    if not base.endswith(":"):
-        base = base + ":"
-    safe = _sanitize_import_bucket_fragment(bucket)
-    q = f"{base}q:{safe}"
-    size_k = f"{base}size:{safe}"
-    lock_k = f"{base}lock:{safe}"
-    return q, size_k, lock_k
+def claim_lease_sec(cfg: dict[str, Any]) -> float:
+    """How long a job claim or import permit lasts without renewal (``worker.claim_lease_sec``)."""
+    try:
+        return max(15.0, float((cfg.get("worker") or {}).get("claim_lease_sec", 90) or 90))
+    except (TypeError, ValueError):
+        return 90.0
 
 
-def ensure_esxi_import_permit_pool(
-    r: redis.Redis, cfg: dict[str, Any], bucket: str, want: int
-) -> str:
-    """Create or resize a token list so ``want`` permits exist (best-effort, lock-protected)."""
-    q, size_k, lock_k = _import_permit_redis_keys(cfg, bucket)
-    want = max(1, int(want))
-    for _ in range(240):
-        cur = r.get(size_k)
-        ln = int(r.llen(q) or 0)
-        # ``ln > want`` means extra permit tokens (double release, manual edits, or old pool state)
-        # and would allow more than ``want`` concurrent imports — rebuild.
-        if cur is not None and int(cur) == want and ln <= want:
-            return q
-        if r.set(lock_k, "1", nx=True, ex=20):
-            try:
-                pipe = r.pipeline()
-                pipe.delete(q)
-                for _i in range(want):
-                    pipe.rpush(q, "1")
-                pipe.set(size_k, str(want))
-                pipe.execute()
-            finally:
-                r.delete(lock_k)
-            return q
-        time.sleep(0.5)
-    raise RuntimeError(
-        f"Timed out initializing ESXi import permit pool for bucket {bucket!r} (key {q!r})"
-    )
+def on_restart_mode(cfg: dict[str, Any]) -> str:
+    """``worker.on_restart``: ``resume`` (default) or ``fail``."""
+    mode = str((cfg.get("worker") or {}).get("on_restart") or "resume").strip().lower()
+    return mode if mode in {"resume", "fail"} else "resume"
 
 
 def acquire_esxi_import_permit(
     r: redis.Redis,
     cfg: dict[str, Any],
-    list_key: str,
+    bucket: str,
     job_id: str,
     stage: str,
+    *,
+    limit: int,
+    worker_id: str | None = None,
+    poll_sec: float = 2.0,
 ) -> None:
+    """Wait for a free import permit in ``bucket`` (at most ``limit`` jobs hold one)."""
     wcfg = cfg.get("worker") or {}
     try:
         wait_max = int(wcfg.get("esxi_import_permit_wait_sec", 604800))
     except (TypeError, ValueError):
         wait_max = 604800
     deadline = time.monotonic() + max(60, wait_max)
+    lease = claim_lease_sec(cfg)
     while time.monotonic() < deadline:
         check_job_cancelled(r, cfg, job_id, stage)
-        popped = r.brpop(list_key, timeout=2)
-        if popped:
+        if jobstore.take_permit(cfg, bucket, job_id, worker_id or WORKER_ID, limit=limit, lease_sec=lease):
             return
-    raise TimeoutError(
-        f"Timed out waiting for ESXi import permit on {list_key!r} after {wait_max}s"
-    )
+        time.sleep(poll_sec)
+    raise TimeoutError(f"Timed out waiting for ESXi import permit on bucket {bucket!r} after {wait_max}s")
 
 
-def release_esxi_import_permit(r: redis.Redis, list_key: str) -> None:
-    r.rpush(list_key, "1")
+def release_esxi_import_permit(cfg: dict[str, Any], bucket: str, job_id: str) -> None:
+    jobstore.drop_permit(cfg, bucket, job_id)
 
 
 def utc_now_iso() -> str:
@@ -2176,7 +2159,7 @@ def process_job(
                 )
             else:
                 bucket = resolve_esxi_import_permit_bucket(cfg, vmdk_path)
-                permit_list: str | None = None
+                permit_held = False
                 if bucket:
                     set_import_permit_status(
                         r,
@@ -2193,9 +2176,6 @@ def process_job(
                     except (TypeError, ValueError):
                         per_esxi = 1
                     per_esxi = max(1, per_esxi)
-                    permit_list = ensure_esxi_import_permit_pool(
-                        r, cfg, bucket, per_esxi
-                    )
                     append_log(
                         r,
                         cfg,
@@ -2204,7 +2184,7 @@ def process_job(
                         MigrationState.IMPORTING.value,
                         "v2 parallel imports: jobs on different ESXi storage ids (buckets) can run at the "
                         "same time; jobs sharing the same bucket are limited to "
-                        f"max_concurrent_imports_per_esxi_storage={per_esxi} (shared across all worker replicas via Redis).",
+                        f"max_concurrent_imports_per_esxi_storage={per_esxi} (shared across all worker replicas).",
                     )
                     append_log(
                         r,
@@ -2212,23 +2192,18 @@ def process_job(
                         job_id,
                         "INFO",
                         MigrationState.IMPORTING.value,
-                        f"ESXi import permit pool: bucket={bucket!r} redis_list={permit_list!r}",
-                    )
-                    append_log(
-                        r,
-                        cfg,
-                        job_id,
-                        "INFO",
-                        MigrationState.IMPORTING.value,
-                        "waiting for a free ESXi import permit (another job may be using this bucket)",
+                        f"waiting for a free ESXi import permit in bucket={bucket!r} "
+                        "(another job may be using this bucket)",
                     )
                     acquire_esxi_import_permit(
                         r,
                         cfg,
-                        permit_list,
+                        bucket,
                         job_id,
                         MigrationState.IMPORTING.value,
+                        limit=per_esxi,
                     )
+                    permit_held = True
                     append_log(
                         r,
                         cfg,
@@ -2280,8 +2255,8 @@ def process_job(
                         enable_vtpm=enable_vtpm,
                     )
                 finally:
-                    if permit_list:
-                        release_esxi_import_permit(r, permit_list)
+                    if bucket and permit_held:
+                        release_esxi_import_permit(cfg, bucket, job_id)
                         set_import_permit_status(
                             r,
                             cfg,
@@ -2391,6 +2366,140 @@ def process_job(
         log.exception("Unhandled failure for job %s", job_id)
 
 
+def run_claimed_job(r: redis.Redis, cfg: dict[str, Any], job_id: str, worker_id: str) -> None:
+    """Run a job this worker claimed, then release the claim.
+
+    An error that escapes the pipeline's own handling (for example the
+    Proxmox client could not be set up) marks the job FAILED, so it does not
+    stay in its state with no worker.
+    """
+    try:
+        process_job(r, job_id)
+    except Exception as exc:
+        log.exception("Worker thread crashed for job %s", job_id)
+        try:
+            state = (jobstore.get_field(cfg, job_id, "state") or "").strip()
+            if state and state not in jobstore.TERMINAL_STATES:
+                fail_job(r, cfg, job_id, state, exc)
+        except Exception:
+            log.exception("Could not mark job %s FAILED", job_id)
+    finally:
+        try:
+            jobstore.release(cfg, job_id, worker_id)
+        except Exception:
+            log.exception("Releasing the claim on job %s failed (it lapses after the lease)", job_id)
+
+
+# Interrupted states a re-run picks up safely: each step checks the VM before it acts.
+_RESUMABLE_STATES = (
+    MigrationState.SATA_BOOT.value,
+    MigrationState.DRIVER_CHECK.value,
+    MigrationState.SCSI_SWAP.value,
+    MigrationState.HORIZON_CONFIG.value,
+    MigrationState.EFI_REDO.value,
+)
+
+
+def _in_queue(r: redis.Redis, queue_key: str, job_id: str) -> bool:
+    try:
+        return r.lpos(queue_key, job_id) is not None
+    except (AttributeError, NotImplementedError, redis.exceptions.ResponseError):
+        return job_id in (r.lrange(queue_key, 0, -1) or [])
+
+
+def _requeue(r: redis.Redis, queue_key: str, job_id: str) -> None:
+    if not _in_queue(r, queue_key, job_id):
+        r.rpush(queue_key, job_id)
+
+
+def _fail_interrupted(r: redis.Redis, cfg: dict[str, Any], job_id: str, data: dict[str, str], why: str) -> None:
+    stage = data.get("state") or "restart"
+    vmid = data.get("proxmox_vmid") or "?"
+    node = data.get("proxmox_node") or "?"
+    message = f"{why}; check VMID {vmid} on node {node} in Proxmox before running it again"
+    append_log(r, cfg, job_id, "ERROR", stage, message)
+    jobstore.update_fields(
+        cfg,
+        job_id,
+        {
+            "state": MigrationState.FAILED.value,
+            "error": message,
+            "last_failed_stage": stage,
+            "updated_at": utc_now_iso(),
+        },
+    )
+
+
+def recover_interrupted_jobs(
+    r: redis.Redis,
+    cfg: dict[str, Any],
+    worker_id: str,
+    *,
+    pending_grace_sec: float = 60.0,
+) -> dict[str, int]:
+    """Handle jobs whose worker went away (their claim lapsed), and lost queue entries.
+
+    With ``worker.on_restart: resume`` (default) a job goes back on the queue
+    and continues from its recorded state when it is PENDING, waiting for an
+    import permit, or past the disk import (boot, driver check, EFI redo). A
+    job interrupted during the disk import is marked FAILED with the VMID to
+    check, since a half-created VM or disk can't be redone safely. With
+    ``fail`` every interrupted job is marked FAILED.
+
+    PENDING jobs no worker holds that are missing from the queue (for example
+    after Redis lost its data) are queued again in both modes.
+    """
+    mode = on_restart_mode(cfg)
+    lease = claim_lease_sec(cfg)
+    queue_key = cfg["redis"]["queue_key"]
+    done = {"requeued": 0, "resumed": 0, "failed": 0}
+    for job_id in jobstore.expired_claims(cfg):
+        # Claiming first means only one worker acts on each interrupted job.
+        if jobstore.claim(cfg, job_id, worker_id, lease_sec=lease) != "claimed":
+            continue
+        data = jobstore.get(cfg, job_id)
+        state = data.get("state") or ""
+        waiting = (
+            state == MigrationState.IMPORTING.value
+            and (data.get("import_permit_state") or "").strip().upper() == "WAITING"
+        )
+        try:
+            if mode == "fail":
+                _fail_interrupted(r, cfg, job_id, data, "Interrupted by a worker restart (worker.on_restart: fail)")
+                done["failed"] += 1
+            elif state == MigrationState.PENDING.value or waiting:
+                append_log(r, cfg, job_id, "WARNING", state, "Worker restarted before the import started; queued again")
+                jobstore.release(cfg, job_id, worker_id)
+                _requeue(r, queue_key, job_id)
+                done["requeued"] += 1
+                continue
+            elif state in _RESUMABLE_STATES:
+                append_log(r, cfg, job_id, "WARNING", state, f"Worker restarted during {state}; continuing from that step")
+                jobstore.release(cfg, job_id, worker_id)
+                _requeue(r, queue_key, job_id)
+                done["resumed"] += 1
+                continue
+            else:
+                _fail_interrupted(r, cfg, job_id, data, f"Interrupted by a worker restart during {state or 'the job'}")
+                done["failed"] += 1
+        except Exception:
+            log.exception("Restart recovery failed for job %s", job_id)
+        jobstore.release(cfg, job_id, worker_id)
+
+    for job_id in jobstore.unclaimed_pending(cfg, older_than_sec=pending_grace_sec):
+        if not _in_queue(r, queue_key, job_id):
+            r.rpush(queue_key, job_id)
+            done["requeued"] += 1
+    if any(done.values()):
+        log.warning(
+            "Restart recovery: %s requeued, %s resumed, %s failed",
+            done["requeued"],
+            done["resumed"],
+            done["failed"],
+        )
+    return done
+
+
 def worker_loop(cfg: dict[str, Any]) -> None:
     # socket_timeout must exceed BLPOP's block time. redis-py applies the command
     # timeout to the socket; when the queue is empty, a 30s BLPOP + 30s socket
@@ -2421,7 +2530,8 @@ def worker_loop(cfg: dict[str, Any]) -> None:
     pool_workers = max(4, pool_workers)
 
     shutdown = threading.Event()
-    instance = f"{socket.gethostname()} pid={os.getpid()} config={CONFIG_PATH}"
+    instance = f"{WORKER_ID} config={CONFIG_PATH}"
+    lease = claim_lease_sec(cfg)
 
     def handle_sig(signum: int, _frame: object | None) -> None:
         try:
@@ -2440,14 +2550,30 @@ def worker_loop(cfg: dict[str, Any]) -> None:
     signal.signal(signal.SIGINT, handle_sig)
 
     log.info(
-        "Worker up (v2): instance=%s queue=%s max_concurrent_imports_per_esxi_storage=%s job_thread_pool_size=%s",
+        "Worker up: instance=%s queue=%s max_concurrent_imports_per_esxi_storage=%s job_thread_pool_size=%s "
+        "on_restart=%s claim_lease_sec=%s",
         instance,
         q,
         per_esxi,
         pool_workers,
+        on_restart_mode(cfg),
+        lease,
     )
 
+    def renew_claims() -> None:
+        # Keep this worker's claims and permits alive; stops with the process.
+        while True:
+            time.sleep(max(5.0, lease / 3))
+            try:
+                jobstore.renew(cfg, WORKER_ID, lease_sec=lease)
+            except Exception:
+                log.exception("Renewing job claims failed; retrying")
+
+    threading.Thread(target=renew_claims, name="claim-renewal", daemon=True).start()
+
     pending: set[Future[Any]] = set()
+    running: set[str] = set()
+    running_lock = threading.Lock()
 
     def prune_done() -> None:
         done = {f for f in pending if f.done()}
@@ -2455,14 +2581,23 @@ def worker_loop(cfg: dict[str, Any]) -> None:
 
     def run(job_id: str) -> None:
         try:
-            process_job(r, job_id)
-        except Exception:
-            log.exception("Worker thread crashed for job %s", job_id)
+            run_claimed_job(r, cfg, job_id, WORKER_ID)
+        finally:
+            with running_lock:
+                running.discard(job_id)
 
     last_drain_log = 0.0
+    last_recovery = 0.0
     with ThreadPoolExecutor(max_workers=pool_workers) as executor:
         while True:
             prune_done()
+            now = time.monotonic()
+            if not shutdown.is_set() and now - last_recovery >= 30.0:
+                last_recovery = now
+                try:
+                    recover_interrupted_jobs(r, cfg, WORKER_ID)
+                except Exception:
+                    log.exception("Restart recovery failed")
             if shutdown.is_set():
                 if not pending:
                     log.info("Worker shutdown complete (%s)", instance)
@@ -2497,6 +2632,20 @@ def worker_loop(cfg: dict[str, Any]) -> None:
                     )
                 else:
                     log.info("Re-queued job %s (shutdown before worker thread started)", job_id)
+                continue
+            try:
+                claimed = jobstore.claim(cfg, job_id, WORKER_ID, lease_sec=lease)
+            except Exception:
+                log.exception("Claiming job %s failed; queuing it again", job_id)
+                r.rpush(q, job_id)
+                time.sleep(1)
+                continue
+            with running_lock:
+                duplicate = job_id in running
+                if claimed == "claimed" and not duplicate:
+                    running.add(job_id)
+            if claimed != "claimed" or duplicate:
+                log.info("Skipping job %s (finished, missing, or already running)", job_id)
                 continue
             fut = executor.submit(run, job_id)
             pending.add(fut)

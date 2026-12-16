@@ -15,7 +15,7 @@ Supports **Windows 11**, **Windows Server**, and **Linux** guests equally. Match
 - **Snapshot safety** — refuses import when the source folder still has VMware snapshot deltas (stale base VMDK).
 - **Operator feedback** — Migrate opens with an immediate busy state and loading banner while defaults/metadata load; enqueue shows progress while jobs are submitted.
 - **No WinRM / Horizon** — guest automation hooks and `pywinrm` were removed; the pipeline ends after guest-agent checks (post-migrate tags applied).
-- **Parallel imports** — Redis permit pools per ESXi storage bucket (see below).
+- **Parallel imports** — import permits per ESXi storage bucket (see below).
 - **CPU presets** — keep imported CPU by default, or apply advanced `args=` presets (root helper required).
 
 ## Screenshot
@@ -25,7 +25,8 @@ Supports **Windows 11**, **Windows Server**, and **Linux** guests equally. Match
 ## What you need
 
 - **Python** 3.10+ (3.11+ recommended)
-- **Redis** (job state, logs, queue, ESXi import permit pools)
+- **Redis** (job queue)
+- **SQLite** (default, in the data volume) or **Postgres** for jobs, logs and import permits
 - **config.yaml** at the default path or pointed to by **`MIGRATION_ENGINE_CONFIG`**
 - Network reachability from the API host and the worker to **Proxmox** and (if used) **vCenter**
 
@@ -60,11 +61,23 @@ See **[DOCKER.md](DOCKER.md)** for Compose (Redis + API + worker; jobs and logs 
 docker compose up -d --scale worker=4
 ```
 
-Import parallelism is still governed by **`worker.max_concurrent_imports_per_esxi_storage`** and per-storage permit buckets in Redis — see **[docs/IMPORT_PARALLELISM.md](docs/IMPORT_PARALLELISM.md)**.
+Import parallelism is still governed by **`worker.max_concurrent_imports_per_esxi_storage`** and per-storage permit buckets — see **[docs/IMPORT_PARALLELISM.md](docs/IMPORT_PARALLELISM.md)**.
 
 ## Worker shutdown (SIGTERM / SIGINT)
 
 The worker stops dequeuing new queue entries after **SIGTERM** or **CTRL+C (SIGINT)**. Any job id already removed from the queue but not yet started is **pushed back** onto the queue. In-flight migrations run to completion on the thread pool before the process exits (Compose `stop_grace_period` should allow enough time for long imports).
+
+## Worker crash or kill (restart recovery)
+
+Each worker claims the jobs it runs and renews the claims while it is alive. If a worker crashes or is killed, its claims and import permits lapse after `worker.claim_lease_sec` (default 90 s), and a running worker (the restarted one, or another replica) picks the jobs up within about a minute after that. What happens is set by `worker.on_restart`:
+
+| State when interrupted | `resume` (default) | `fail` |
+|---|---|---|
+| PENDING, or IMPORTING still waiting for a permit | queued again | FAILED |
+| SATA_BOOT, DRIVER_CHECK, EFI_REDO | queued again; continues from that step | FAILED |
+| IMPORTING (VM shell created or disk import running) | FAILED, with the VMID and node to check | FAILED |
+
+A job marked FAILED this way says which VMID to check in Proxmox before you run it again. PENDING jobs that are missing from the Redis queue (for example after Redis lost its data) are queued again in both modes.
 
 ## Prerequisites
 
@@ -164,7 +177,7 @@ With the example above:
 
 - Start with `max_concurrent_imports_per_esxi_storage: 1` (safe baseline).
 - Increase to `2` only after confirming ESXi datastore/network stability.
-- Scale workers only when Redis, Proxmox API, and storage IO can sustain it.
+- Scale workers only when Redis, the job database, Proxmox API, and storage IO can sustain it.
 - Keep VM name uniqueness and VMID safety checks enabled (already handled by the API).
 
 For deeper details and bucket strategy, see [`docs/IMPORT_PARALLELISM.md`](docs/IMPORT_PARALLELISM.md).

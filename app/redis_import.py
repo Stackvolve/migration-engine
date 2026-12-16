@@ -21,6 +21,10 @@ from app.tables import job_fields, job_logs, jobs, redis_imports
 log = logging.getLogger("migration-db")
 
 
+_FINISHED = ("COMPLETED", "FAILED", "CANCELLED")
+_LAPSED = "1970-01-01T00:00:00+00:00"
+
+
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -29,7 +33,8 @@ def _jobs(r: Any, cfg: dict[str, Any], conn: Any) -> int:
     """Job hashes and their logs, as they are.
 
     Jobs still queued stay in the Redis queue and run as before. A job a 2.x
-    worker was running when it stopped keeps its state, as it did in 2.x.
+    worker was running when it stopped gets a lapsed claim, so the worker's
+    restart recovery queues it again or fails it (``worker.on_restart``).
     """
     redis_cfg = cfg.get("redis") or {}
     prefix = str(redis_cfg.get("job_key_prefix") or "migration:job:")
@@ -49,13 +54,17 @@ def _jobs(r: Any, cfg: dict[str, Any], conn: Any) -> int:
         if not job_id or job_id in have:
             continue
         stamp = raw.get("updated_at") or raw.get("created_at") or _now()
+        state = raw.get("state") or "PENDING"
+        interrupted = state not in ("PENDING", *_FINISHED)
         conn.execute(
             insert(jobs).values(
                 id=job_id,
-                state=raw.get("state") or "PENDING",
+                state=state,
                 vm_name=raw.get("vm_name", ""),
                 created_at=raw.get("created_at") or stamp,
                 updated_at=stamp,
+                worker_id="redis-import" if interrupted else None,
+                lease_until=_LAPSED if interrupted else None,
             )
         )
         conn.execute(insert(job_fields), [{"job_id": job_id, "name": k, "value": v} for k, v in raw.items()])

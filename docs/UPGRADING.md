@@ -2,13 +2,15 @@
 
 ## 2.x to the next release: jobs move to a SQL database
 
-Migration jobs and their logs move out of Redis into a SQL database. SQLite is the default and needs no setup; Postgres is optional (see [DOCKER.md](../DOCKER.md#job-store-sqlite-or-postgres)). Redis keeps only the job queue and the import permits, and Compose now gives it a volume so the queue survives a restart.
+Migration jobs, their logs and the ESXi import permits move out of Redis into a SQL database. SQLite is the default and needs no setup; Postgres is optional (see [DOCKER.md](../DOCKER.md#job-store-sqlite-or-postgres)). Redis keeps only the job queue, and Compose now gives it a volume so the queue survives a restart.
+
+Workers also recover from a crash now: a job a crashed or killed worker was running is queued again or marked FAILED (`worker.on_restart`, see [Restart recovery](#restart-recovery)), and an import permit it held frees itself.
 
 ### Before you start
 
 1. **Back up your config** (`config.docker.yaml` and `.env`).
 2. **Know where your jobs are.** In 2.x the Compose file runs Redis **without a named volume**, so recreating the Redis container loses every job and log. The steps below copy them into the database *before* Redis is recreated. Don't run `docker compose down` or a plain `docker compose up -d` until step 4.
-3. **Optional: let running migrations finish.** A job a 2.x worker was running when it stops keeps its state after the upgrade, as it did in 2.x when a worker stopped.
+3. **Optional: let running migrations finish.** A job the 2.x worker was still running when it stops is handled by restart recovery after the upgrade: queued again if it hadn't started importing or was past the import, otherwise marked FAILED with the VMID to check (see [Restart recovery](#restart-recovery)).
 
 ### Upgrade
 
@@ -28,11 +30,29 @@ Migration jobs and their logs move out of Redis into a SQL database. SQLite is t
    ```
 
    It lists `Imported from Redis: jobs (N at ...)`. The jobs page shows the same jobs as before.
-4. Wait until no job is **PENDING** (the queue lives in Redis, which is recreated now), then recreate Redis with its new volume:
+4. Recreate Redis with its new volume:
 
    ```bash
    docker compose up -d
    ```
+
+   The new Redis starts with an empty queue. Within about two minutes the worker queues every PENDING job again, so jobs that were waiting are not lost.
+
+### Restart recovery
+
+Two new `worker` settings, both optional:
+
+```yaml
+worker:
+  on_restart: resume     # or: fail
+  claim_lease_sec: 90
+```
+
+- `on_restart: resume` (default): a job interrupted while PENDING, while waiting for an import permit, or after the disk import (SATA_BOOT, DRIVER_CHECK, EFI_REDO) is queued again and continues from its step. A job interrupted during the disk import is marked FAILED with the VMID and node to check, because a half-created VM can't be redone safely.
+- `on_restart: fail`: every interrupted job is marked FAILED.
+- `claim_lease_sec`: how long after a worker stops a job claim or import permit lapses. Recovery runs about every 30 to 55 s, so an interrupted job is handled within `claim_lease_sec` plus about a minute.
+
+`worker.import_permit_prefix` is no longer used; the old `migration:import_permit:*` keys in Redis can be deleted.
 
 ### Troubleshooting
 
