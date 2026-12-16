@@ -9,7 +9,6 @@ Roll back to v1.x images/code for the previous in-process global semaphore behav
 
 from __future__ import annotations
 
-import json
 import logging
 import os
 import re
@@ -28,6 +27,7 @@ import redis
 import yaml
 from proxmoxer import ProxmoxAPI
 
+from app import jobstore
 from app.pve_safety import validate_job_vmid_and_storage
 from app.states import MigrationState
 
@@ -248,14 +248,6 @@ def connect_proxmox_args_helper(cfg: dict[str, Any]) -> ProxmoxAPI | None:
     return None
 
 
-def job_key(cfg: dict[str, Any], job_id: str) -> str:
-    return f"{cfg['redis']['job_key_prefix']}{job_id}"
-
-
-def job_log_key(cfg: dict[str, Any], job_id: str) -> str:
-    return f"{job_key(cfg, job_id)}{cfg['redis']['job_log_suffix']}"
-
-
 def _sanitize_import_bucket_fragment(s: str, max_len: int = 96) -> str:
     out: list[str] = []
     for ch in s:
@@ -435,7 +427,7 @@ def append_log(
     if exc is not None:
         payload["exception"] = repr(exc)
         payload["traceback"] = traceback.format_exc()
-    r.rpush(job_log_key(cfg, job_id), json.dumps(payload))
+    jobstore.append_log(cfg, job_id, payload)
 
 
 def mark_job_cancelled_operator(
@@ -446,23 +438,23 @@ def mark_job_cancelled_operator(
     stage: str = "",
 ) -> None:
     """Mark job CANCELLED (operator stop). Idempotent if already terminal."""
-    key = job_key(cfg, job_id)
-    cur = (r.hget(key, "state") or "").strip()
+    cur = (jobstore.get_field(cfg, job_id, "state") or "").strip()
     if cur in (MigrationState.COMPLETED.value, MigrationState.FAILED.value, MigrationState.CANCELLED.value):
-        r.hdel(key, "cancel_requested")
+        jobstore.delete_field(cfg, job_id, "cancel_requested")
         return
     st = stage or "stop"
     append_log(r, cfg, job_id, "INFO", st, "migration stopped by operator")
-    r.hset(
-        key,
-        mapping={
+    jobstore.update_fields(
+        cfg,
+        job_id,
+        {
             "state": MigrationState.CANCELLED.value,
             "error": "Stopped by operator",
             "last_failed_stage": st,
             "updated_at": utc_now_iso(),
         },
     )
-    r.hdel(key, "cancel_requested")
+    jobstore.delete_field(cfg, job_id, "cancel_requested")
 
 
 def check_job_cancelled(
@@ -471,8 +463,7 @@ def check_job_cancelled(
     job_id: str,
     stage: str,
 ) -> None:
-    key = job_key(cfg, job_id)
-    if (r.hget(key, "cancel_requested") or "").strip() != "1":
+    if (jobstore.get_field(cfg, job_id, "cancel_requested") or "").strip() != "1":
         return
     mark_job_cancelled_operator(r, cfg, job_id, stage=stage)
     raise MigrationAborted
@@ -485,10 +476,9 @@ def set_state(
     state: MigrationState,
     **extra: str,
 ) -> None:
-    key = job_key(cfg, job_id)
     mapping: dict[str, str] = {"state": state.value, "updated_at": utc_now_iso()}
     mapping.update({k: str(v) for k, v in extra.items()})
-    r.hset(key, mapping=mapping)
+    jobstore.update_fields(cfg, job_id, mapping)
 
 
 def set_import_permit_status(
@@ -506,7 +496,6 @@ def set_import_permit_status(
     - NONE: import path has no bucket serialization
     - RELEASED: permit was released after import step
     """
-    key = job_key(cfg, job_id)
     mapping: dict[str, str] = {
         "import_permit_state": str(permit_state).strip().upper(),
         "import_permit_updated_at": utc_now_iso(),
@@ -518,7 +507,7 @@ def set_import_permit_status(
     else:
         # Keep key present but empty so UI knows bucket is intentionally absent.
         mapping["import_permit_bucket"] = ""
-    r.hset(key, mapping=mapping)
+    jobstore.update_fields(cfg, job_id, mapping)
 
 
 def fail_job(
@@ -530,9 +519,10 @@ def fail_job(
 ) -> None:
     msg = f"{type(exc).__name__}: {exc}"
     append_log(r, cfg, job_id, "ERROR", stage, msg, exc)
-    r.hset(
-        job_key(cfg, job_id),
-        mapping={
+    jobstore.update_fields(
+        cfg,
+        job_id,
+        {
             "state": MigrationState.FAILED.value,
             "error": msg,
             "last_failed_stage": stage,
@@ -1954,10 +1944,7 @@ def stage_driver_check_agent_ip(
         fail_job(r, cfg, job_id, MigrationState.DRIVER_CHECK.value, err)
         raise MigrationAborted from err
 
-    r.hset(
-        job_key(cfg, job_id),
-        mapping={"guest_ip": ip, "updated_at": utc_now_iso()},
-    )
+    jobstore.update_fields(cfg, job_id, {"guest_ip": ip, "updated_at": utc_now_iso()})
     append_log(r, cfg, job_id, "INFO", MigrationState.DRIVER_CHECK.value, f"guest ip: {ip}")
 
     grace = float(wcfg.get("post_first_boot_agent_grace_sec", 120))
@@ -2096,10 +2083,9 @@ def process_job(
     job_id: str,
 ) -> None:
     cfg = load_config()
-    key = job_key(cfg, job_id)
-    data = r.hgetall(key)
+    data = jobstore.get(cfg, job_id)
     if not data:
-        log.warning("Missing job hash for %s", job_id)
+        log.warning("Missing job %s", job_id)
         return
 
     state = MigrationState(data.get("state", MigrationState.PENDING.value))
@@ -2148,7 +2134,7 @@ def process_job(
         if job_kind == "efi_redo":
             if state == MigrationState.PENDING:
                 set_state(r, cfg, job_id, MigrationState.EFI_REDO)
-            data = r.hgetall(key)
+            data = jobstore.get(cfg, job_id)
             state = MigrationState(data.get("state", MigrationState.EFI_REDO.value))
             if state in (MigrationState.CANCELLED, MigrationState.FAILED):
                 return
@@ -2313,7 +2299,7 @@ def process_job(
                         )
             set_state(r, cfg, job_id, MigrationState.SATA_BOOT)
 
-        data = r.hgetall(key)
+        data = jobstore.get(cfg, job_id)
         state = MigrationState(data.get("state", MigrationState.SATA_BOOT.value))
         if state in (MigrationState.CANCELLED, MigrationState.FAILED):
             return
@@ -2335,7 +2321,7 @@ def process_job(
             )
             set_state(r, cfg, job_id, MigrationState.DRIVER_CHECK)
 
-        data = r.hgetall(key)
+        data = jobstore.get(cfg, job_id)
         state = MigrationState(data.get("state", MigrationState.DRIVER_CHECK.value))
         if state in (MigrationState.CANCELLED, MigrationState.FAILED):
             return
@@ -2416,6 +2402,11 @@ def worker_loop(cfg: dict[str, Any]) -> None:
         socket_timeout=60,
         retry_on_timeout=True,
     )
+    # Migrate the SQL store and, on the first start after an upgrade, copy
+    # records from Redis. A database that cannot be migrated stops the worker.
+    from app import db
+
+    db.prepare(cfg, r)
     q = cfg["redis"]["queue_key"]
     wcfg = cfg.get("worker") or {}
     try:

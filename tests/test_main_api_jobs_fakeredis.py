@@ -10,6 +10,8 @@ import fakeredis
 import pytest
 from starlette.testclient import TestClient
 
+from app import jobstore
+
 
 @pytest.fixture
 def client(main_module: Any) -> TestClient:
@@ -80,9 +82,9 @@ def test_post_jobs_with_explicit_vmdk_enqueues_and_writes_hash(
     assert fake_redis.llen(q) == 1
     queued = fake_redis.lpop(q)
     assert queued == body["job_id"]
-    key = main_module.job_key(cfg, body["job_id"])
-    assert fake_redis.hget(key, "vm_name") == "ApiGuest"
-    assert fake_redis.hget(key, "firmware") == "uefi"
+    stored = jobstore.get(cfg, body["job_id"])
+    assert stored["vm_name"] == "ApiGuest"
+    assert stored["firmware"] == "uefi"
 
 
 def test_post_jobs_409_when_proxmox_vmid_already_in_use(
@@ -126,10 +128,10 @@ def test_migrate_selected_409_when_guest_has_active_job(
 ) -> None:
     cfg = main_module.load_config()
     jid = str(uuid.uuid4())
-    key = main_module.job_key(cfg, jid)
-    fake_redis.hset(
-        key,
-        mapping={
+    jobstore.update_fields(
+        cfg,
+        jid,
+        {
             "job_id": jid,
             "vm_name": "BlockedGuest",
             "state": "IMPORTING",
@@ -254,14 +256,14 @@ def test_migrate_selected_override_writes_per_vm_firmware(
     cfg = main_module.load_config()
     jobs = {}
     for jid in body["job_ids"]:
-        key = main_module.job_key(cfg, jid)
-        jobs[fake_redis.hget(key, "vm_name")] = {
-            "firmware": fake_redis.hget(key, "firmware"),
-            "guest_profile": fake_redis.hget(key, "guest_profile"),
-            "enable_vtpm": fake_redis.hget(key, "enable_vtpm"),
-            "memory_mb": fake_redis.hget(key, "memory_mb"),
-            "cores": fake_redis.hget(key, "cores"),
-            "vlan": fake_redis.hget(key, "vlan"),
+        key = jid
+        jobs[jobstore.get_field(cfg, key, "vm_name")] = {
+            "firmware": jobstore.get_field(cfg, key, "firmware"),
+            "guest_profile": jobstore.get_field(cfg, key, "guest_profile"),
+            "enable_vtpm": jobstore.get_field(cfg, key, "enable_vtpm"),
+            "memory_mb": jobstore.get_field(cfg, key, "memory_mb"),
+            "cores": jobstore.get_field(cfg, key, "cores"),
+            "vlan": jobstore.get_field(cfg, key, "vlan"),
         }
     assert jobs["WinVDI"] == {
         "firmware": "uefi",
@@ -336,9 +338,9 @@ def test_enqueue_efi_redo_pending_enqueues_only_tagged_vms(
     q = cfg["redis"]["queue_key"]
     assert fake_redis.llen(q) == 2
     jid = fake_redis.lindex(q, 0)
-    key = main_module.job_key(cfg, jid)
-    assert fake_redis.hget(key, "job_kind") == "efi_redo"
-    assert fake_redis.hget(key, "state") == "PENDING"
+    key = jid
+    assert jobstore.get_field(cfg, key, "job_kind") == "efi_redo"
+    assert jobstore.get_field(cfg, key, "state") == "PENDING"
 
 
 def test_enqueue_efi_redo_pending_subset_rejects_missing_required_tags(

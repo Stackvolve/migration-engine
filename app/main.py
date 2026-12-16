@@ -13,11 +13,11 @@ import sys
 import time
 import threading
 from collections import defaultdict
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Iterator, Literal
+from typing import Any, AsyncIterator, Iterator, Literal
 
 import redis
 import yaml
@@ -29,6 +29,7 @@ from pyVim.connect import Disconnect, SmartConnect
 from pyVmomi import vim
 from starlette.middleware.sessions import SessionMiddleware
 
+from app import db, jobstore
 from app import ui as ui_module
 from app.pve_safety import validate_job_vmid_and_storage
 from app.states import MigrationState
@@ -103,10 +104,6 @@ def load_config() -> dict[str, Any]:
 def redis_client() -> redis.Redis:
     cfg = load_config()
     return redis.from_url(cfg["redis"]["url"], decode_responses=True)
-
-
-def job_key(cfg: dict[str, Any], job_id: str) -> str:
-    return f"{cfg['redis']['job_key_prefix']}{job_id}"
 
 
 @contextmanager
@@ -595,6 +592,15 @@ if not str(_ui.get("password_hash") or "").strip() and str(_ui.get("password") o
         file=sys.stderr,
     )
 
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    # Migrate the SQL store and, on the first start after an upgrade, copy
+    # records from Redis. A database that cannot be migrated stops startup.
+    db.prepare(load_config(), redis_client())
+    yield
+
+
 # The OpenAPI schema lists every route; serve it (and the docs pages) only to
 # signed-in users. See the /openapi.json and /docs routes below.
 app = FastAPI(
@@ -603,6 +609,7 @@ app = FastAPI(
     docs_url=None,
     redoc_url=None,
     openapi_url=None,
+    lifespan=_lifespan,
 )
 app.add_middleware(
     SessionMiddleware,
@@ -624,17 +631,9 @@ _TERMINAL_JOB_STATES = frozenset(
 )
 
 
-def _iter_job_record_raw(r: redis.Redis, cfg: dict[str, Any]) -> Iterator[dict[str, str]]:
-    """Yield raw job hashes (excluding log list keys)."""
-    prefix = cfg["redis"]["job_key_prefix"]
-    log_suffix = cfg["redis"]["job_log_suffix"]
-    for key in r.scan_iter(f"{prefix}*", count=100):
-        if key.endswith(log_suffix):
-            continue
-        data = r.hgetall(key)
-        if not data or not data.get("job_id"):
-            continue
-        yield data
+def _iter_job_record_raw(r: redis.Redis | None, cfg: dict[str, Any]) -> Iterator[dict[str, str]]:
+    """Yield every job's fields from the SQL store (``r`` is unused; kept for callers)."""
+    yield from jobstore.list_jobs(cfg)
 
 
 def _job_row_sort_ts(data: dict[str, str]) -> str:
@@ -1181,10 +1180,9 @@ def create_job(body: CreateJobRequest) -> JobRecord:
     mapping.update(_firmware_fields_to_mapping(fw, prof, vtpm))
     if body.qemu_cpu_preset is not None:
         mapping["qemu_cpu_preset"] = body.qemu_cpu_preset
-    key = job_key(cfg, job_id)
-    r.hset(key, mapping=mapping)
+    jobstore.update_fields(cfg, job_id, mapping)
     r.rpush(cfg["redis"]["queue_key"], job_id)
-    return _job_record_for_api(cfg, r.hgetall(key))
+    return _job_record_for_api(cfg, jobstore.get(cfg, job_id))
 
 
 @api.post("/jobs/migrate-selected")
@@ -1337,8 +1335,7 @@ def migrate_selected(body: MigrateSelectedRequest) -> dict[str, Any]:
             mapping["vlan"] = vlan_s
         if body.qemu_cpu_preset is not None:
             mapping["qemu_cpu_preset"] = body.qemu_cpu_preset
-        key = job_key(cfg, job_id)
-        r.hset(key, mapping=mapping)
+        jobstore.update_fields(cfg, job_id, mapping)
         r.rpush(cfg["redis"]["queue_key"], job_id)
         active_by_lower[name.lower()] = {
             "job_id": job_id,
@@ -1521,8 +1518,7 @@ def enqueue_efi_redo_pending(body: EfiRedoEnqueueRequest) -> dict[str, Any]:
             "guest_profile": "windows",
             "enable_vtpm": "0",
         }
-        key = job_key(cfg, job_id)
-        r.hset(key, mapping=mapping)
+        jobstore.update_fields(cfg, job_id, mapping)
         r.rpush(cfg["redis"]["queue_key"], job_id)
         active_by_lower[row["name"].lower()] = {
             "job_id": job_id,
@@ -1624,8 +1620,7 @@ def enqueue_from_vcenter(body: VCenterEnqueueRequest) -> dict[str, Any]:
                 firmware_mode="importer",
             )
             mapping.update(_firmware_fields_to_mapping(fw, prof, vtpm))
-            key = job_key(cfg, job_id)
-            r.hset(key, mapping=mapping)
+            jobstore.update_fields(cfg, job_id, mapping)
             r.rpush(cfg["redis"]["queue_key"], job_id)
             active_by_lower[vm.name.lower()] = {
                 "job_id": job_id,
@@ -1642,9 +1637,7 @@ def enqueue_from_vcenter(body: VCenterEnqueueRequest) -> dict[str, Any]:
 @api.get("/jobs/{job_id}", response_model=JobRecord)
 def get_job(job_id: str) -> JobRecord:
     cfg = load_config()
-    r = redis_client()
-    key = job_key(cfg, job_id)
-    data = r.hgetall(key)
+    data = jobstore.get(cfg, job_id)
     if not data:
         raise HTTPException(status_code=404, detail="Job not found")
     return _job_record_for_api(cfg, data)
@@ -1655,8 +1648,7 @@ def stop_job(job_id: str) -> JobRecord:
     """Request worker cancellation; queued PENDING jobs may be finalised immediately."""
     cfg = load_config()
     r = redis_client()
-    key = job_key(cfg, job_id)
-    data = r.hgetall(key)
+    data = jobstore.get(cfg, job_id)
     if not data:
         raise HTTPException(status_code=404, detail="Job not found")
     try:
@@ -1664,20 +1656,19 @@ def stop_job(job_id: str) -> JobRecord:
     except ValueError:
         state = MigrationState.PENDING
     if state in (MigrationState.COMPLETED, MigrationState.FAILED, MigrationState.CANCELLED):
-        r.hdel(key, "cancel_requested")
+        jobstore.delete_field(cfg, job_id, "cancel_requested")
         return _job_record_for_api(cfg, data)
 
-    pipe = r.pipeline(transaction=True)
-    pipe.hset(key, "cancel_requested", "1")
-    pipe.lrem(cfg["redis"]["queue_key"], 0, job_id)
-    results = pipe.execute()
-    removed = int(results[-1]) if results else 0
+    # Flag first, then take the job off the queue: a worker that pops it in
+    # between sees the flag and stops it itself.
+    jobstore.update_fields(cfg, job_id, {"cancel_requested": "1"})
+    removed = int(r.lrem(cfg["redis"]["queue_key"], 0, job_id) or 0)
 
-    data = r.hgetall(key)
+    data = jobstore.get(cfg, job_id)
     if removed > 0 and data.get("state") == MigrationState.PENDING.value:
         mark_job_cancelled_operator(r, cfg, job_id, stage="PENDING")
 
-    return _job_record_for_api(cfg, r.hgetall(key))
+    return _job_record_for_api(cfg, jobstore.get(cfg, job_id))
 
 
 @api.get("/jobs")
@@ -1695,9 +1686,7 @@ def list_jobs(state: str | None = None) -> list[JobRecord]:
 @api.get("/jobs/{job_id}/log")
 def get_job_log(job_id: str, limit: int = 200) -> list[dict[str, Any]]:
     cfg = load_config()
-    r = redis_client()
-    log_key = f"{job_key(cfg, job_id)}{cfg['redis']['job_log_suffix']}"
-    lines = r.lrange(log_key, -limit, -1)
+    lines = jobstore.read_log(cfg, job_id, limit=limit)
     parsed: list[dict[str, Any]] = []
     for line in lines:
         try:

@@ -23,6 +23,10 @@ services:
     platform: linux/amd64
     restart: unless-stopped
     networks: [migration]
+    # The queue survives a Redis restart (job records are in the database).
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis-data:/data
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -42,6 +46,8 @@ services:
       - "8000:8000"
     environment:
       MIGRATION_ENGINE_CONFIG: /app/config.docker.yaml
+      # Empty: SQLite in the migration-data volume. Postgres: see the postgres profile.
+      MIGRATION_ENGINE_DATABASE_URL: ${MIGRATION_ENGINE_DATABASE_URL:-}
     # Explicit so a botched `docker commit` cannot leave ENTRYPOINT=sleep.
     entrypoint: ["uvicorn"]
     command: ["main:app", "--host", "0.0.0.0", "--port", "8000"]
@@ -59,6 +65,8 @@ services:
       start_period: 15s
     volumes:
       - ./config.docker.yaml:/app/config.docker.yaml
+      # SQLite database (unless MIGRATION_ENGINE_DATABASE_URL points elsewhere).
+      - migration-data:/app/data
 
   # v2.0+: run multiple workers for parallel jobs; ESXi import concurrency is capped per storage id in Redis
   # (see worker.max_concurrent_imports_per_esxi_storage). Example: docker compose up -d --scale worker=4
@@ -72,6 +80,7 @@ services:
     networks: [migration]
     environment:
       MIGRATION_ENGINE_CONFIG: /app/config.docker.yaml
+      MIGRATION_ENGINE_DATABASE_URL: ${MIGRATION_ENGINE_DATABASE_URL:-}
     # Explicit so a botched `docker commit` cannot leave ENTRYPOINT=sleep.
     entrypoint: ["python"]
     command: ["worker.py"]
@@ -79,7 +88,36 @@ services:
       disable: true
     volumes:
       - ./config.docker.yaml:/app/config.docker.yaml:ro
+      - migration-data:/app/data
+
+  # Optional Postgres for the job store (default is SQLite in migration-data).
+  #   .env:  MIGRATION_ENGINE_DB_PASSWORD=<random>
+  #          MIGRATION_ENGINE_DATABASE_URL=postgresql://migration_engine:<same>@postgres:5432/migration_engine
+  #   docker compose --profile postgres up -d
+  postgres:
+    profiles: [postgres]
+    image: postgres:16-alpine
+    platform: linux/amd64
+    restart: unless-stopped
+    networks: [migration]
+    environment:
+      POSTGRES_DB: migration_engine
+      POSTGRES_USER: migration_engine
+      # The image refuses to start without a password.
+      POSTGRES_PASSWORD: ${MIGRATION_ENGINE_DB_PASSWORD:-}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "migration_engine", "-d", "migration_engine"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
 
 networks:
   migration:
     driver: bridge
+
+volumes:
+  redis-data:
+  migration-data:
+  postgres-data:

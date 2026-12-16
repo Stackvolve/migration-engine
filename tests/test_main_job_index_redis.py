@@ -1,4 +1,4 @@
-"""Redis-backed job index and guest migration history merge (fakeredis)."""
+"""Job index (SQL store) and guest migration history merge."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ from typing import Any
 import fakeredis
 import pytest
 
+from app import jobstore
 from app.main import (
     _active_migration_index_by_vm_name,
     _assert_no_active_migration_for_vm_names,
@@ -41,10 +42,10 @@ def _seed_job(
     updated_at: str,
     error: str = "",
 ) -> None:
-    key = f"{cfg['redis']['job_key_prefix']}{job_id}"
-    r.hset(
-        key,
-        mapping={
+    jobstore.update_fields(
+        cfg,
+        job_id,
+        {
             "job_id": job_id,
             "vm_name": vm_name,
             "state": state,

@@ -54,7 +54,7 @@ Open **http://127.0.0.1:8000/** and sign in with `ui.password`. The footer shows
 
 **Container image (GHCR):** [`ghcr.io/stackvolve/migration-engine`](https://github.com/Stackvolve/migration-engine/pkgs/container/migration-engine) (published on each GitHub release).
 
-See **[DOCKER.md](DOCKER.md)** for Compose (Redis + API + worker). Scale workers for more dequeue capacity, for example:
+See **[DOCKER.md](DOCKER.md)** for Compose (Redis + API + worker; jobs and logs in SQLite by default, or Postgres). Upgrading from 2.x: **[docs/UPGRADING.md](docs/UPGRADING.md)**. Scale workers for more dequeue capacity, for example:
 
 ```bash
 docker compose up -d --scale worker=4
