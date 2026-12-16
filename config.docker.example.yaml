@@ -65,6 +65,11 @@ proxmox:
   #   allowed_storage_ids:
   #     - ceph-migrate-rbd
   #   scratch_purge_require_vm_disk_name: true
+# Jobs and their logs are kept in a SQL database: by default SQLite in /app/data
+# (the migration-data volume). For Postgres set database.url here or
+# MIGRATION_ENGINE_DATABASE_URL in .env (wins over this file).
+# database:
+#   url: postgresql://migration_engine:CHANGE_ME@postgres:5432/migration_engine
 redis:
   url: redis://redis:6379/0
   queue_key: migration:queue

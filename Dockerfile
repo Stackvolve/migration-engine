@@ -13,6 +13,7 @@ ARG MIGRATION_ENGINE_GIT_REVISION=unknown
 ENV PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     MIGRATION_ENGINE_CONFIG=/app/config.docker.yaml \
+    MIGRATION_ENGINE_DATA_DIR=/app/data \
     MIGRATION_ENGINE_VERSION=${MIGRATION_ENGINE_VERSION} \
     MIGRATION_ENGINE_GIT_REVISION=${MIGRATION_ENGINE_GIT_REVISION}
 
@@ -32,6 +33,8 @@ COPY main.py worker.py VERSION ./
 COPY static/ ./static/
 COPY scripts/hash-password.py ./scripts/
 COPY config.docker.example.yaml /app/config.docker.yaml
+# SQLite database (default store); Compose mounts a volume here.
+RUN mkdir -p /app/data
 
 EXPOSE 8000
 

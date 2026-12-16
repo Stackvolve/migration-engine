@@ -9,3 +9,6 @@ proxmoxer==2.3.0
 requests==2.34.2
 pydantic==2.14.4
 pyvmomi==9.1.2.0
+SQLAlchemy==2.1.10
+alembic==1.20.1
+psycopg[binary]==3.3.10

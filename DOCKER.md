@@ -79,9 +79,27 @@ docker compose up -d
 
 (If you use a bind-mounted `config.docker.yaml`, place it next to `docker-compose.yml` before `up`.)
 
+## Job store (SQLite or Postgres)
+
+Migration **jobs** and their **logs** live in a SQL database. Redis holds only the job queue and coordination: the per-storage import permits and short-lived locks. Compose runs Redis with an append-only file in the **`redis-data`** volume, so the queue survives a Redis restart.
+
+Pick the database when you deploy:
+
+- **SQLite (default).** Nothing to set. The api and worker share `/app/data/migration-engine.db` in the **`migration-data`** volume. All of them must run on the same host (`--scale worker=N` is fine).
+- **Postgres, bundled.** In `.env` set `MIGRATION_ENGINE_DB_PASSWORD` to a random value and `MIGRATION_ENGINE_DATABASE_URL=postgresql://migration_engine:<that password>@postgres:5432/migration_engine`, then `docker compose --profile postgres up -d`. For an air-gapped host, add `postgres:16-alpine` to the images you `docker save`.
+- **Postgres you already run.** Set only `MIGRATION_ENGINE_DATABASE_URL` (or `database.url` in `config.docker.yaml`; the environment wins).
+
+The api and the worker apply schema migrations when they start. If the database cannot be reached or migrated, they exit and Compose restarts them. At start they print the database in use (password hidden), and a warning if a SQLite file is not on a volume.
+
+**Upgrading from 2.x.** Follow **[docs/UPGRADING.md](docs/UPGRADING.md)**. On the first start, the api (or the worker) copies the job hashes and logs from Redis into the database, once; the Redis keys are left in place. If Redis is unreachable then, the copy is retried at the next start. To run it by hand: `docker compose exec api python -m app.db import-redis`. `docker compose exec api python -m app.db status` shows the database, its schema revision and what was imported.
+
+**Backups.** SQLite: back up the `migration-data` volume (stop the api and worker first, or use `sqlite3 migration-engine.db ".backup copy.db"`). Postgres: `pg_dump`.
+
 ## Environment
 
 - **`MIGRATION_ENGINE_CONFIG`**: path to YAML inside the container (default `/app/config.docker.yaml`). Set in compose for both `api` and `worker`.
+- **`MIGRATION_ENGINE_DATABASE_URL`** (optional): SQLAlchemy URL of the job store, for example `postgresql://user:pass@host:5432/db`. Empty: SQLite in `MIGRATION_ENGINE_DATA_DIR`.
+- **`MIGRATION_ENGINE_DATA_DIR`**: folder of the SQLite file (image default `/app/data`, the `migration-data` volume).
 - **`MIGRATION_ENGINE_GIT_REVISION`** (optional): short commit or build id; exposed in **`GET /version`** and the in-app Help panel for “which build is running?”.
 - **Optional root-only args helper credentials** under `proxmox.args_helper_*`: used only by the worker when writing `qemu args=` (required on PVE because only root can set `args`). This advanced `args=` path is mainly for VBS-focused CPU tuning and should be validated by an admin for your hardware before use.
 
