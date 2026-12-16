@@ -4,9 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-import worker
-
-
+from app import worker
 def test_resolve_job_firmware_defaults_uefi_windows_vtpm() -> None:
     fw, prof, vtpm = worker._resolve_job_firmware_profile({}, {"proxmox": {}})
     assert fw == "uefi"
@@ -56,8 +54,7 @@ def test_ostype_for_profile() -> None:
 
 
 def test_hints_from_import_metadata_maps_ovmf_and_win() -> None:
-    import ui as ui_module
-
+    from app import ui as ui_module
     meta = {
         "create-args": {
             "bios": "ovmf",
@@ -78,8 +75,7 @@ def test_hints_from_import_metadata_maps_ovmf_and_win() -> None:
 
 
 def test_hints_from_import_metadata_maps_seabios_linux() -> None:
-    import ui as ui_module
-
+    from app import ui as ui_module
     meta = {"create-args": {"bios": "seabios", "ostype": "l26", "memory": 2048, "cores": 2}}
     hint = ui_module._hints_from_import_metadata(meta, {"proxmox": {}})
     assert hint["firmware"] == "seabios"
@@ -90,8 +86,7 @@ def test_hints_from_import_metadata_maps_seabios_linux() -> None:
 
 
 def test_import_metadata_volume_arg_strips_storage_prefix() -> None:
-    import ui as ui_module
-
+    from app import ui as ui_module
     assert (
         ui_module._import_metadata_volume_arg("esxi", "esxi:ha-datacenter/test2/clone1/clone1.vmx")
         == "ha-datacenter/test2/clone1/clone1.vmx"
@@ -104,8 +99,7 @@ def test_import_metadata_volume_arg_strips_storage_prefix() -> None:
 
 def test_hints_from_import_metadata_string_memory_and_sockets_only() -> None:
     """PVE often returns memory as a string and omits cores when cores-per-socket is 1."""
-    import ui as ui_module
-
+    from app import ui as ui_module
     meta = {
         "create-args": {
             "bios": "seabios",

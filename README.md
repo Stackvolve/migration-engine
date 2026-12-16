@@ -119,7 +119,7 @@ Use this quick map when you need to find CPU controls:
   - `config.yaml` -> default Proxmox target settings (`proxmox.*`) used by jobs.
 
 - **Code path (for administrators/developers changing preset definitions):**
-  - `worker.py` -> `QEMU_CPU_PRESET_ARGS` (the actual advanced `-cpu ...` argument strings).
+  - `app/worker.py` -> `QEMU_CPU_PRESET_ARGS` (the actual advanced `-cpu ...` argument strings).
   - `static/index.html` -> migrate modal CPU preset options shown to operators.
 
 Root-level requirement for advanced mode:
@@ -183,6 +183,14 @@ pytest
 ```
 
 Some tests use **fakeredis** (see `requirements-dev.txt`) for queue/job-hash behaviour without a real Redis server. API tests exercise authenticated `/jobs` and `/migration-defaults` with Proxmox calls mocked.
+
+`scripts/ci-local.sh` runs the same checks as CI (pytest and pip-audit) in `.venv-ci` with Python 3.12; add `--image` to build the image too and check that it starts. `scripts/release-local.sh` prepares a release (dry run by default; `--publish` tags it and creates the GitHub release, which publishes the image to GHCR).
+
+### Layout
+
+- `app/`: the code. `app/main.py` is the API and UI, `app/worker.py` the worker; modules import each other as `from app import ui` or `from app.states import ...`.
+- `main.py`, `worker.py` at the root: entrypoints only (`uvicorn main:app`, `python worker.py`), so the commands are the same for old and new images.
+- `requirements.txt`, `requirements-dev.txt`: exact pins. To upgrade, change the pin, run `scripts/ci-local.sh --image`, and commit both.
 
 ### Self-hosted CI on Docker (e.g. Portainer)
 

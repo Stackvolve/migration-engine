@@ -14,8 +14,7 @@ def _fake_vc(_cfg: dict[str, Any]) -> Iterator[Any]:
 
 
 def test_inventory_merge_pve_only_when_vmware_not_configured(monkeypatch: pytest.MonkeyPatch) -> None:
-    import main
-
+    from app import main
     pve = [
         {
             "name": "Alpha",
@@ -39,8 +38,7 @@ def test_inventory_merge_pve_only_when_vmware_not_configured(monkeypatch: pytest
 
 
 def test_inventory_merge_enriches_matching_guest_from_vcenter(monkeypatch: pytest.MonkeyPatch) -> None:
-    import main
-
+    from app import main
     pve = [
         {
             "name": "Beta",
@@ -83,8 +81,7 @@ def test_inventory_merge_enriches_matching_guest_from_vcenter(monkeypatch: pytes
 
 
 def test_inventory_merge_falls_back_to_pve_on_vcenter_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    import main
-
+    from app import main
     pve = [
         {
             "name": "Gamma",

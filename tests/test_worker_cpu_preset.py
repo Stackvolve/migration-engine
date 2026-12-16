@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from worker import _qemu_cpu_preset_from_job
+from app.worker import _qemu_cpu_preset_from_job
 
 _CFG: dict = {"proxmox": {}}
 

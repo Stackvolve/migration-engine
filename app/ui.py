@@ -17,7 +17,7 @@ from pydantic import BaseModel, Field
 from pyVim.connect import Disconnect, SmartConnect
 from proxmoxer import ProxmoxAPI
 
-from login_security import LoginThrottle, check_dashboard_password
+from app.login_security import LoginThrottle, check_dashboard_password
 
 logger = logging.getLogger(__name__)
 
@@ -33,7 +33,7 @@ def _config_path() -> Path:
 
 def load_yaml() -> dict[str, Any]:
     try:
-        from config_validate import validate_loaded_config
+        from app.config_validate import validate_loaded_config
     except ModuleNotFoundError:
         def validate_loaded_config(data: Any) -> dict[str, Any]:
             if data is None:

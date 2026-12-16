@@ -7,3 +7,5 @@ __pycache__
 *.md
 .env
 config.yaml
+.venv-ci
+dist

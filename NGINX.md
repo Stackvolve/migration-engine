@@ -107,4 +107,4 @@ Point `upstream` at the machine IP and published port (firewall permitting), e.g
 ## See also
 
 - **[DOCKER.md](DOCKER.md)** — compose stack, ports, config path.  
-- **`SessionMiddleware`** in `main.py` — `https_only`, `same_site`, `max_age` if you later tighten cookies for HTTPS-only deployments.
+- **`SessionMiddleware`** in `app/main.py` — `https_only`, `same_site`, `max_age` if you later tighten cookies for HTTPS-only deployments.

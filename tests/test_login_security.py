@@ -10,8 +10,8 @@ import yaml
 from pydantic import ValidationError
 from starlette.testclient import TestClient
 
-from config_validate import validate_loaded_config
-from login_security import LoginThrottle, hash_password
+from app.config_validate import validate_loaded_config
+from app.login_security import LoginThrottle, hash_password
 
 
 def _raw(ui: dict) -> dict:

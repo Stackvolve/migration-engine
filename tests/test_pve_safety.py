@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from pve_safety import proxmox_safety, validate_job_vmid_and_storage, validate_scratch_purge_volume
+from app.pve_safety import proxmox_safety, validate_job_vmid_and_storage, validate_scratch_purge_volume
 
 
 def test_validate_vmid_in_range() -> None:

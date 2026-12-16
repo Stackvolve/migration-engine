@@ -11,7 +11,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from login_security import is_password_hash
+from app.login_security import is_password_hash
 
 # Text that marks a value copied from an example config. Example values are
 # public, so a session secret built from one lets anyone forge a login cookie.

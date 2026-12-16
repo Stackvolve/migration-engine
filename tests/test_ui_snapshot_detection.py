@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from ui import (
+from app.ui import (
     SnapshotPresentError,
     _bucket_snapshot_deltas,
     esxi_guest_snapshot_delta_uris,
