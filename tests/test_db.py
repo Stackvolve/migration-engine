@@ -71,7 +71,7 @@ def test_postgres_urls_use_psycopg3_and_hide_password(monkeypatch: pytest.Monkey
 def test_upgrade_is_idempotent_and_reports_revision() -> None:
     db.upgrade({})
     db.upgrade({})
-    assert db.current_revision({}) == "0001"
+    assert db.current_revision({}) == "0002"
 
 
 def test_new_database_is_created_in_data_dir(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
@@ -190,7 +190,7 @@ def test_command_line_upgrade_and_import(tmp_path: Any) -> None:
         [sys.executable, "-m", "app.db", "upgrade"], env=env, capture_output=True, text=True, timeout=60
     )
     assert out.returncode == 0, out.stderr
-    assert "revision 0001" in out.stdout
+    assert "revision 0002" in out.stdout
     out = subprocess.run(
         [sys.executable, "-m", "app.db", "import-redis"], env=env, capture_output=True, text=True, timeout=60
     )

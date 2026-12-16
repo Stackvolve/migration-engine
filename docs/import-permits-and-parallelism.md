@@ -4,13 +4,15 @@
 
 The heaviest step in a VMware → Proxmox move is usually **Proxmox `import-from`**: the hypervisor reads the source VMDK from ESXi-linked storage while creating the new VM disk. That phase stresses **ESXi and the data path** far more than later stages (boot prep, guest-agent checks).
 
-The worker therefore uses a **Redis-backed import permit** so operators can cap **concurrent import-from operations per bucket**, instead of accidentally running many disk pulls at once.
+The worker therefore uses an **import permit** so operators can cap **concurrent import-from operations per bucket**, instead of accidentally running many disk pulls at once.
 
 **Important:** The permit covers the **import-from window** (including the worker’s wait until Proxmox finishes the async import), not the entire job. Other pipeline stages can overlap between jobs.
 
 ## What a “bucket” is
 
-A bucket is the **string key** for one permit pool in Redis. Jobs that share the same bucket compete for the same token list.
+A bucket is the **string key** for one set of permits. Jobs that share the same bucket compete for the same permits.
+
+Permits are rows in the job database (SQLite or Postgres), one per job holding a slot. The worker that holds a permit renews its lease while it runs; if the worker crashes or is killed, the permit frees itself once the lease lapses (`worker.claim_lease_sec`, default 90 s). In 2.x permits were Redis tokens, and a crashed worker could leave a bucket blocked until the pool was rebuilt by hand.
 
 ### PVE volid form (typical from ESXi storage listings)
 
@@ -19,8 +21,8 @@ Example:
 `sh12:ha-datacenter/DS1/VM1/vm1.vmdk`
 
 - **Bucket** = the Proxmox **linked ESXi storage id** — the substring **before the first `:`** → here **`sh12`**.
-- Two jobs using **`sh12:…`** share one pool → **serialized** import-from when `max_concurrent_imports_per_esxi_storage` is `1`.
-- A job using **`sh13:…`** uses a **different** pool → it can import **in parallel** with a `sh12` job (one permit per bucket).
+- Two jobs using **`sh12:…`** share one bucket → **serialized** import-from when `max_concurrent_imports_per_esxi_storage` is `1`.
+- A job using **`sh13:…`** uses a **different** bucket → it can import **in parallel** with a `sh12` job (one permit per bucket).
 
 ### `esxi:…` URI form (path-style import reference)
 
@@ -28,9 +30,9 @@ Example:
 
 `esxi:ha-datacenter/test2/clone1/clone1.vmdk`
 
-There is **no** `storage-id:` prefix. The worker buckets on **`esxi:<first>/<second>`** path segments (lowercased), e.g. **`esxi:ha-datacenter/test2`**, so imports under the same DC/datastore prefix share a pool.
+There is **no** `storage-id:` prefix. The worker buckets on **`esxi:<first>/<second>`** path segments (lowercased), e.g. **`esxi:ha-datacenter/test2`**, so imports under the same DC/datastore prefix share a bucket.
 
-Very short `esxi:` paths (not enough segments) fall back to a single global pool key **`esxi_legacy_uri`**.
+Very short `esxi:` paths (not enough segments) fall back to a single global bucket **`esxi_legacy_uri`**.
 
 ## Default behaviour (no extra config)
 
@@ -57,9 +59,10 @@ If **`esxi_import_permit_bucket_override` is omitted**, no merging happens — *
 
 | Setting | Role |
 |--------|------|
-| `worker.max_concurrent_imports_per_esxi_storage` | Max concurrent **import-from** operations **per bucket** (shared across all worker processes via Redis). |
-| `worker.esxi_import_permit_bucket_override` | Optional map from computed bucket → canonical permit key (merge pools). **Default: unset.** |
-| `worker.import_permit_prefix` | Optional Redis key prefix for permit lists (advanced). |
+| `worker.max_concurrent_imports_per_esxi_storage` | Max concurrent **import-from** operations **per bucket** (shared across all worker processes through the job database). |
+| `worker.esxi_import_permit_bucket_override` | Optional map from computed bucket → canonical permit key (merge buckets). **Default: unset.** |
+| `worker.claim_lease_sec` | How long a permit (and a job claim) lasts without renewal by its worker. **Default: 90.** |
+| `worker.import_permit_prefix` | No longer used (it was the Redis key prefix for permit lists in 2.x). |
 
 ## UI
 

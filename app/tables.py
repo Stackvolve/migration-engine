@@ -17,6 +17,21 @@ jobs = Table(
     Column("vm_name", String(500), nullable=False, index=True),
     Column("created_at", String(40), nullable=False, index=True),
     Column("updated_at", String(40), nullable=False),
+    # The worker running the job and until when its claim holds; a worker
+    # renews its claims while alive, so a lapsed claim means it went away.
+    Column("worker_id", String(200), nullable=True, index=True),
+    Column("lease_until", String(40), nullable=True),
+)
+
+# ESXi import permits: one row per job holding a slot in a bucket. A row
+# whose lease lapsed (its worker went away) no longer counts.
+import_permits = Table(
+    "import_permits",
+    metadata,
+    Column("bucket", String(200), primary_key=True),
+    Column("job_id", String(64), primary_key=True),
+    Column("worker_id", String(200), nullable=False),
+    Column("lease_until", String(40), nullable=False),
 )
 
 job_fields = Table(

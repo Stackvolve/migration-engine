@@ -7,7 +7,7 @@ are ignored; unknown keys under ``proxmox``, ``vmware``, and ``worker`` are pres
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -104,6 +104,10 @@ class WorkerConfig(BaseModel):
 
     max_concurrent_imports_per_esxi_storage: int = Field(default=1, ge=1, le=256)
     job_thread_pool_size: int = Field(default=24, ge=1, le=4096)
+    # Jobs a crashed worker was running: queue them again where safe (resume) or fail them.
+    on_restart: Literal["resume", "fail"] = "resume"
+    # How long a job claim or import permit lasts without renewal by its worker.
+    claim_lease_sec: int = Field(default=90, ge=15, le=3600)
 
 
 class MigrationEngineConfig(BaseModel):

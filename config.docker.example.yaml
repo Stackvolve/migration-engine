@@ -77,9 +77,13 @@ redis:
   job_log_suffix: :log
 worker:
   # SIGTERM/SIGINT: stop dequeuing, re-queue job if popped but not started, drain in-flight work (see README).
+  # Jobs a crashed or killed worker was running: resume (queue again where safe) or fail (see README).
+  on_restart: resume
+  # Job claims and import permits lapse this long after their worker stops renewing them.
+  claim_lease_sec: 90
   max_concurrent_imports_per_esxi_storage: 1
   # Optional (OFF by default): merge permit buckets only when you explicitly set this map.
-  # If omitted, each PVE ESXi storage id (e.g. sh12 vs sh13) keeps its own pool — imports can run in parallel.
+  # If omitted, each PVE ESXi storage id (e.g. sh12 vs sh13) keeps its own permits — imports can run in parallel.
   # Use only when several storages funnel through the same ESXi host and you need one shared cap:
   # esxi_import_permit_bucket_override:
   #   sh12: esx-host-dc1
