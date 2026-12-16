@@ -73,6 +73,8 @@ The dashboard password signs in as `admin`. Each route needs one permission (`vi
 
 Started and stopped migrations and changed settings are written to the **audit log** (Audit page, `GET /audit`) with who did it: `ui-session` for the dashboard password, `token:<name>` for a token. Changed settings are listed by name, never by value. The newest `worker.audit_retain` entries are kept (default 2000).
 
+Add-on packages can replace sign-in and the permission check, add routes, pages and header links, and forward audit entries: see **[docs/EXTENSIONS.md](docs/EXTENSIONS.md)**. `GET /version` reports the `edition` (`community` unless an add-on sets it).
+
 ## Docker
 
 **Container image (GHCR):** [`ghcr.io/stackvolve/migration-engine`](https://github.com/Stackvolve/migration-engine/pkgs/container/migration-engine) (published on each GitHub release).

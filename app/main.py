@@ -30,6 +30,7 @@ from pyVmomi import vim
 from starlette.middleware.sessions import SessionMiddleware
 
 from app import audit, db, jobstore
+from app import extensions as extensions_module
 from app import ui as ui_module
 from app.pve_safety import validate_job_vmid_and_storage
 from app.states import MigrationState
@@ -1972,6 +1973,7 @@ def app_version() -> dict[str, str]:
         "name": app.title,
         "version": app.version,
         "code_fingerprint": _runtime_code_fingerprint(),
+        "edition": extensions_module.registry.edition,
     }
     rev = (os.environ.get("MIGRATION_ENGINE_GIT_REVISION") or "").strip()
     if rev:
@@ -2038,3 +2040,6 @@ app.include_router(ui_router)
 
 if STATIC_DIR.is_dir():
     app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+
+# Add-ons (app/extensions.py): after the core routes, so theirs come last.
+extensions_module.load_extensions(app)

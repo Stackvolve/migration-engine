@@ -119,6 +119,8 @@ def require_ui_session(request: Request) -> None:
 
 class LoginBody(BaseModel):
     password: str = Field(..., min_length=1)
+    # Only for an auth backend whose sign-in form asks for one (an add-on).
+    username: str | None = Field(default=None, max_length=200)
 
 
 class VMwarePartial(BaseModel):
@@ -251,6 +253,7 @@ def auth_status(request: Request) -> dict[str, Any]:
         "authenticated": authed,
         "credentials_verified": bool(request.session.get(SESSION_CREDENTIALS_VERIFIED)) if authed else False,
         "vmware_configured": vmware_credentials_configured(cfg),
+        "edition": registry.edition,
         "login": {
             "fields": list(form.get("fields") or ["password"]),
             "hint": str(form.get("hint") or ""),
@@ -260,6 +263,7 @@ def auth_status(request: Request) -> dict[str, Any]:
     if principal is not None:
         out["actor"] = principal.actor
         out["permissions"] = granted(principal)
+        out["nav"] = registry.nav_for(principal)
     return out
 
 

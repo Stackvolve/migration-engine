@@ -61,6 +61,7 @@ Nothing to do for existing installs: the dashboard password still signs in, now 
 - `ui.api_tokens` gives scripts and agents their own tokens with a role (`admin`, `operator`, `viewer`); see [API tokens, roles and the audit log](../README.md#api-tokens-roles-and-the-audit-log). A token shorter than 24 characters, a placeholder, an unknown role or a duplicate name stops startup with a message saying which.
 - A caller without the permission a route needs gets **403** instead of the result.
 - Started and stopped migrations and changed settings go to the audit log (**Audit** page, `GET /audit`).
+- Add-on packages (for example the Enterprise add-on) load at startup in the API and the worker; see [EXTENSIONS.md](EXTENSIONS.md). With none installed nothing changes. `MIGRATION_ENGINE_EXTENSIONS=none` turns installed add-ons off. `GET /version` now includes `edition`.
 
 ### Troubleshooting
 
