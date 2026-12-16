@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from worker import _normalize_pve_tags, _post_migration_tags
+from app.worker import _normalize_pve_tags, _post_migration_tags
 
 
 def test_normalize_pve_tags_splits_and_deduplicates() -> None:

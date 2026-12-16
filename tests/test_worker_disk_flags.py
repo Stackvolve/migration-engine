@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from worker import _disk_line_merge_options
+from app.worker import _disk_line_merge_options
 
 
 def test_disk_line_merge_options_adds_perf_flags() -> None:

@@ -33,8 +33,7 @@ jobs:
       - name: Run tests
         run: pytest --tb=short -q
 
-      - name: pip-audit (advisory)
-        continue-on-error: true
+      - name: pip-audit
         run: |
-          pip install pip-audit
+          pip install pip-audit==2.9.0
           pip-audit -r requirements.txt

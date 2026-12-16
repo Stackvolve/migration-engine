@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from worker import (
+from app.worker import (
     QEMU_CPU_PRESET_ARGS,
     _qemu_cpu_preset_args_map,
     _qemu_cpu_preset_from_job,

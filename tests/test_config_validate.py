@@ -3,7 +3,7 @@ from __future__ import annotations
 import pytest
 from pydantic import ValidationError
 
-from config_validate import validate_loaded_config
+from app.config_validate import validate_loaded_config
 
 
 def test_validate_minimal_fixture_structure() -> None:

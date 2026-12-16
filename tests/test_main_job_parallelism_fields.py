@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from main import JobRecord, MigrationState, _job_parallelism_api_fields
+from app.main import JobRecord, MigrationState, _job_parallelism_api_fields
 
 
 def _base_rec(**kwargs: Any) -> JobRecord:

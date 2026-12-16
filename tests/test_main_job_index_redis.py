@@ -7,7 +7,7 @@ from typing import Any
 import fakeredis
 import pytest
 
-from main import (
+from app.main import (
     _active_migration_index_by_vm_name,
     _assert_no_active_migration_for_vm_names,
     _merge_migration_history_into_vm_rows,

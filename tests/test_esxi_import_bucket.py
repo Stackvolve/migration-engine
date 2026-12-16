@@ -1,6 +1,6 @@
 """Unit tests for ESXi import concurrency bucket (v2 worker)."""
 
-from worker import (
+from app.worker import (
     apply_esxi_import_permit_bucket_override,
     esxi_import_concurrency_bucket,
     resolve_esxi_import_permit_bucket,

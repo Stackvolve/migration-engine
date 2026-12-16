@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from worker import allocate_sequential_free_vmids
+from app.worker import allocate_sequential_free_vmids
 
 
 def test_allocate_respects_in_use_and_order() -> None:

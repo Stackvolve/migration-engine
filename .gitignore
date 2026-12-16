@@ -13,3 +13,5 @@ config.*.yaml
 *.pfx
 migration-bundle-amd64.tar
 redis-amd64-rootfs.tar
+.venv-ci/
+dist/

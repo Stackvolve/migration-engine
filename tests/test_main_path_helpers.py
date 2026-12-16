@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from main import _deepest_rel_dir_for_esxi, _job_row_sort_ts, _split_bracketed_datastore_path
+from app.main import _deepest_rel_dir_for_esxi, _job_row_sort_ts, _split_bracketed_datastore_path
 
 
 def test_split_bracketed_datastore_path_vmware_style() -> None:
