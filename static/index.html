@@ -466,6 +466,12 @@
       display: flex;
       flex-direction: column;
     }
+    /* Controls a caller lacks the permission for (body gets can-<permission> classes). */
+    body:not(.can-migrate-run) .needs-migrate-run,
+    body:not(.can-settings-edit) .needs-settings-edit,
+    body:not(.can-settings-view) .needs-settings-view,
+    body:not(.can-audit-view) .needs-audit-view { display: none !important; }
+    #audit-table td.audit-detail { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.8rem; word-break: break-word; }
   </style>
 </head>
 <body>
@@ -505,7 +511,8 @@
         <span id="header-version-chip" class="hint" style="margin: 0 0.25rem 0 0">Version …</span>
         <button type="button" class="secondary nav" id="nav-home">Guests</button>
         <button type="button" class="secondary nav" id="nav-jobs">Migrations</button>
-        <button type="button" class="secondary nav" id="nav-credentials">Settings</button>
+        <button type="button" class="secondary nav needs-audit-view" id="nav-audit">Audit</button>
+        <button type="button" class="secondary nav needs-settings-view" id="nav-credentials">Settings</button>
         <button type="button" class="secondary" id="btn-help" title="Overview and features">Help</button>
         <button type="button" class="secondary" id="btn-logout">Sign out</button>
       </nav>
@@ -523,7 +530,7 @@
             <button type="button" class="secondary" id="btn-refresh-vms">Refresh list</button>
             <button type="button" class="secondary" id="btn-select-all-vms">Select all</button>
             <button type="button" class="secondary" id="btn-clear-vm-selection">Clear selection</button>
-            <button type="button" class="primary" id="btn-open-migrate-modal" disabled>Migrate selected…</button>
+            <button type="button" class="primary" id="btn-open-migrate-modal" data-needs="migrate-run" disabled>Migrate selected…</button>
             <button
               type="button"
               class="secondary"
@@ -571,7 +578,7 @@
           </p>
           <div class="actions" style="margin-bottom: 0.75rem;">
             <button type="button" class="secondary" id="btn-refresh-jobs">Refresh now</button>
-            <button type="button" class="danger" id="btn-bulk-cancel-pending" disabled title="Select PENDING jobs below">
+            <button type="button" class="danger" id="btn-bulk-cancel-pending" data-needs="migrate-run" disabled title="Select PENDING jobs below">
               Cancel selected (PENDING)
             </button>
           </div>
@@ -825,7 +832,7 @@
             </table>
           </div>
           <div class="actions">
-            <button type="button" class="primary" id="btn-migrate-confirm">Enqueue migration</button>
+            <button type="button" class="primary" id="btn-migrate-confirm" data-needs="migrate-run">Enqueue migration</button>
             <button type="button" class="secondary" id="btn-migrate-cancel">Cancel</button>
           </div>
           <p class="hint" id="mig-enqueue-status" aria-live="polite"></p>
@@ -855,8 +862,30 @@
           <div class="actions">
             <button type="button" class="secondary" id="btn-job-detail-copy">Copy diagnostics</button>
             <button type="button" class="secondary" id="btn-job-detail-refresh">Refresh now</button>
-            <button type="button" class="danger hidden" id="btn-job-detail-stop">Stop migration</button>
+            <button type="button" class="danger hidden" id="btn-job-detail-stop" data-needs="migrate-run">Stop migration</button>
             <button type="button" class="secondary" id="btn-job-detail-close">Close</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="view-audit" class="hidden">
+        <div class="card">
+          <h2>Audit log</h2>
+          <p class="hint">
+            Who did what, newest first: migrations started and stopped, and settings changed (which fields, never their
+            values). <strong>Actor</strong> is <code>ui-session</code> for the dashboard password, or
+            <code>token:&lt;name&gt;</code> for an API token from <code>ui.api_tokens</code>.
+          </p>
+          <div class="actions" style="margin-bottom: 0.75rem;">
+            <button type="button" class="secondary" id="btn-refresh-audit">Refresh</button>
+            <button type="button" class="secondary" id="btn-audit-older" disabled>Older</button>
+          </div>
+          <div id="audit-status" class="hint"></div>
+          <div style="overflow-x: auto;">
+            <table class="vm-table" id="audit-table" hidden>
+              <thead><tr><th>Time (UTC)</th><th>Actor</th><th>Action</th><th>Detail</th></tr></thead>
+              <tbody id="audit-tbody"></tbody>
+            </table>
           </div>
         </div>
       </div>
@@ -896,8 +925,8 @@
           <label for="vmw-insecure" style="margin:0">Disable TLS verification (insecure)</label>
         </div>
         <div class="actions">
-          <button type="button" class="primary" id="btn-save-vmw">Save VMware</button>
-          <button type="button" class="secondary" id="btn-test-vmw">Test connection</button>
+          <button type="button" class="primary" id="btn-save-vmw" data-needs="settings-edit">Save VMware</button>
+          <button type="button" class="secondary" id="btn-test-vmw" data-needs="settings-edit">Test connection</button>
         </div>
       </div>
 
@@ -955,8 +984,8 @@
           </div>
         </div>
         <div class="actions">
-          <button type="button" class="primary" id="btn-save-px">Save Proxmox</button>
-          <button type="button" class="secondary" id="btn-test-px">Test connection</button>
+          <button type="button" class="primary" id="btn-save-px" data-needs="settings-edit">Save Proxmox</button>
+          <button type="button" class="secondary" id="btn-test-px" data-needs="settings-edit">Test connection</button>
         </div>
       </div>
 
@@ -1450,18 +1479,76 @@
       document.getElementById("nav-home").classList.toggle("active", which === "home");
       document.getElementById("nav-jobs").classList.toggle("active", which === "jobs");
       document.getElementById("nav-credentials").classList.toggle("active", which === "credentials");
+      document.getElementById("nav-audit").classList.toggle("active", which === "audit");
+    }
+
+    // Permissions of the signed-in caller (GET /api/auth/status). Controls marked
+    // needs-<permission> (class) or data-needs="<permission>" are hidden without it.
+    let myPermissions = new Set();
+
+    function applyPermissions(list) {
+      myPermissions = new Set(list || []);
+      for (const cls of Array.from(document.body.classList)) {
+        if (cls.startsWith("can-")) document.body.classList.remove(cls);
+      }
+      for (const p of myPermissions) document.body.classList.add("can-" + p.replace(/\./g, "-"));
+      document.querySelectorAll("[data-needs]").forEach((el) => {
+        el.classList.add("needs-" + el.getAttribute("data-needs"));
+      });
+    }
+
+    let auditOffset = 0;
+    const AUDIT_PAGE = 100;
+
+    async function loadAuditList(offset) {
+      auditOffset = Math.max(0, offset || 0);
+      const status = document.getElementById("audit-status");
+      const table = document.getElementById("audit-table");
+      const tbody = document.getElementById("audit-tbody");
+      status.textContent = "Loading…";
+      try {
+        const d = await api("/audit?limit=" + AUDIT_PAGE + "&offset=" + auditOffset);
+        const items = d.items || [];
+        tbody.innerHTML = items
+          .map(
+            (e) =>
+              "<tr><td style=\"white-space:nowrap\">" +
+              escapeHtml((e.ts || "").replace("T", " ").slice(0, 19)) +
+              "</td><td>" +
+              escapeHtml(e.actor || "") +
+              "</td><td>" +
+              escapeHtml(e.action || "") +
+              '</td><td class="audit-detail">' +
+              escapeHtml(JSON.stringify(e.detail || {})) +
+              "</td></tr>"
+          )
+          .join("");
+        table.hidden = items.length === 0;
+        status.textContent = items.length
+          ? "Entries " + (auditOffset + 1) + "–" + (auditOffset + items.length) + "."
+          : auditOffset
+            ? "No older entries."
+            : "No entries yet.";
+        document.getElementById("btn-audit-older").disabled = items.length < AUDIT_PAGE;
+      } catch (e) {
+        table.hidden = true;
+        status.textContent = "Could not load the audit log: " + (e.message || String(e));
+      }
     }
 
     function showAppView(which) {
       const vh = document.getElementById("view-home");
       const vj = document.getElementById("view-jobs");
       const vc = document.getElementById("view-credentials");
+      const va = document.getElementById("view-audit");
       stopJobsPoll();
       if (which !== "jobs") closeJobDetailPanel();
       show(vh, which === "home");
       show(vj, which === "jobs");
       show(vc, which === "credentials");
+      show(va, which === "audit");
       setNavActive(which);
+      if (which === "audit") loadAuditList(0);
       if (which === "jobs") {
         loadJobsList();
         startJobsPoll();
@@ -1891,7 +1978,7 @@
             escapeHtml(j.job_id) +
             '">Details</button> <button type="button" class="secondary btn-job-log" data-job-id="' +
             escapeHtml(j.job_id) +
-            '">Logs</button> <button type="button" class="danger btn-job-stop" data-job-id="' +
+            '">Logs</button> <button type="button" class="danger btn-job-stop needs-migrate-run" data-job-id="' +
             escapeHtml(j.job_id) +
             '"' +
             (terminal ? " disabled" : "") +
@@ -2505,6 +2592,7 @@
       const app = document.getElementById("app-screen");
       const health = document.getElementById("health-strip");
       if (st.authenticated) {
+        applyPermissions(st.permissions);
         show(login, false);
         show(app, true);
         show(health, true);
@@ -2796,6 +2884,9 @@
       showAppView("jobs");
     };
     document.getElementById("nav-credentials").onclick = () => showAppView("credentials");
+    document.getElementById("nav-audit").onclick = () => showAppView("audit");
+    document.getElementById("btn-refresh-audit").onclick = () => loadAuditList(0);
+    document.getElementById("btn-audit-older").onclick = () => loadAuditList(auditOffset + AUDIT_PAGE);
     document.getElementById("btn-refresh-jobs").onclick = () => loadJobsList();
     document.getElementById("jobs-select-all-pending").addEventListener("change", (e) => {
       const want = e.target.checked;

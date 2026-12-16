@@ -54,6 +54,14 @@ worker:
 
 `worker.import_permit_prefix` is no longer used; the old `migration:import_permit:*` keys in Redis can be deleted.
 
+### API tokens, roles and the audit log
+
+Nothing to do for existing installs: the dashboard password still signs in, now as the `admin` role, and sessions from before the upgrade stay signed in. New, all optional:
+
+- `ui.api_tokens` gives scripts and agents their own tokens with a role (`admin`, `operator`, `viewer`); see [API tokens, roles and the audit log](../README.md#api-tokens-roles-and-the-audit-log). A token shorter than 24 characters, a placeholder, an unknown role or a duplicate name stops startup with a message saying which.
+- A caller without the permission a route needs gets **403** instead of the result.
+- Started and stopped migrations and changed settings go to the audit log (**Audit** page, `GET /audit`).
+
 ### Troubleshooting
 
 - **`import from Redis failed ... will be retried at the next start`**: the api or worker couldn't reach Redis. Fix `redis.url`, then restart the api, or run `docker compose exec api python -m app.db import-redis`.

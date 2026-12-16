@@ -23,6 +23,26 @@ def is_placeholder(value: str) -> bool:
     return any(marker in lowered for marker in _PLACEHOLDER_MARKERS)
 
 
+class ApiTokenConfig(BaseModel):
+    """One ``ui.api_tokens`` entry: callers send ``Authorization: Bearer <token>``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_.@-]+$")
+    token: str = Field(min_length=24, max_length=4096)
+    role: Literal["admin", "operator", "viewer"] = "operator"
+
+    @field_validator("token")
+    @classmethod
+    def _token_not_placeholder(cls, value: str) -> str:
+        if is_placeholder(value) or value != value.strip():
+            raise ValueError(
+                "ui.api_tokens token is a placeholder or has surrounding spaces; generate one with "
+                'python -c "import secrets; print(secrets.token_urlsafe(32))"'
+            )
+        return value
+
+
 class UiConfig(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
@@ -34,6 +54,20 @@ class UiConfig(BaseModel):
         max_length=4096,
         description="Secret for signed browser sessions (use a long random string)",
     )
+
+    api_tokens: list[ApiTokenConfig] = Field(
+        default_factory=list, description="API tokens for scripts and agents (name, token, role)"
+    )
+
+    @field_validator("api_tokens")
+    @classmethod
+    def _tokens_unique(cls, value: list[ApiTokenConfig]) -> list[ApiTokenConfig]:
+        names = [t.name for t in value]
+        if len(set(names)) != len(names):
+            raise ValueError("ui.api_tokens names must be unique (the name is what the audit log shows)")
+        if len({t.token for t in value}) != len(value):
+            raise ValueError("ui.api_tokens tokens must be unique")
+        return value
 
     @field_validator("session_secret")
     @classmethod

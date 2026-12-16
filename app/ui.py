@@ -17,7 +17,19 @@ from pydantic import BaseModel, Field
 from pyVim.connect import Disconnect, SmartConnect
 from proxmoxer import ProxmoxAPI
 
-from app.login_security import LoginThrottle, check_dashboard_password
+from app import audit
+from app.auth import (
+    SETTINGS_EDIT,
+    SETTINGS_VIEW,
+    VIEW,
+    SignInUnavailable,
+    authenticate_request,
+    granted,
+    requires,
+    session_principal,
+    sign_in,
+)
+from app.login_security import LoginThrottle
 
 logger = logging.getLogger(__name__)
 
@@ -98,8 +110,11 @@ def mask_proxmox(p: dict[str, Any]) -> dict[str, Any]:
 
 
 def require_ui_session(request: Request) -> None:
-    if not request.session.get("ui_authenticated"):
-        raise HTTPException(status_code=401, detail="Not authenticated")
+    """Any signed-in caller (UI session or API token); 401 otherwise.
+
+    Routes that do something use ``app.auth.requires(permission)`` instead.
+    """
+    authenticate_request(request, load_yaml)
 
 
 class LoginBody(BaseModel):
@@ -221,22 +236,37 @@ SESSION_CREDENTIALS_VERIFIED = "credentials_verified"
 
 
 @router.get("/api/auth/status")
-def auth_status(request: Request) -> dict[str, bool]:
-    """Includes credentials_verified so the SPA does not need a separate /api/auth/gate call."""
-    authed = bool(request.session.get("ui_authenticated"))
+def auth_status(request: Request) -> dict[str, Any]:
+    """Sign-in state for the UI: who is signed in, what they may do, the sign-in form.
+
+    Includes credentials_verified so the SPA does not need a separate /api/auth/gate call.
+    """
+    from app.extensions import registry
+
+    principal = session_principal(request)
+    authed = principal is not None
     cfg = load_yaml()
-    return {
+    form = dict(getattr(registry.auth_backend, "login_form", None) or {})
+    out: dict[str, Any] = {
         "authenticated": authed,
         "credentials_verified": bool(request.session.get(SESSION_CREDENTIALS_VERIFIED)) if authed else False,
         "vmware_configured": vmware_credentials_configured(cfg),
+        "login": {
+            "fields": list(form.get("fields") or ["password"]),
+            "hint": str(form.get("hint") or ""),
+            "sso_url": form.get("sso_url") or None,
+        },
     }
+    if principal is not None:
+        out["actor"] = principal.actor
+        out["permissions"] = granted(principal)
+    return out
 
 
 @router.get("/api/auth/gate")
 def auth_gate(request: Request) -> dict[str, Any]:
     """Deprecated: use GET /api/auth/status (includes credentials_verified). Kept for older clients."""
-    authed = bool(request.session.get("ui_authenticated"))
-    if not authed:
+    if session_principal(request) is None:
         return {"authenticated": False, "credentials_verified": False, "vmware_configured": False}
     cfg = load_yaml()
     return {
@@ -319,13 +349,13 @@ def _complete_credentials_check_impl(request: Request) -> dict[str, Any]:
     }
 
 
-@router.post("/api/auth/complete-credentials-check", dependencies=[Depends(require_ui_session)])
+@router.post("/api/auth/complete-credentials-check", dependencies=[Depends(requires(VIEW))])
 def complete_credentials_check(request: Request) -> dict[str, Any]:
     """Verify VMware + Proxmox using saved config; mark session so Home shows the VM list."""
     return _complete_credentials_check_impl(request)
 
 
-@router.post("/api/ui/complete-onboarding", dependencies=[Depends(require_ui_session)])
+@router.post("/api/ui/complete-onboarding", dependencies=[Depends(requires(VIEW))])
 def complete_onboarding(request: Request) -> dict[str, Any]:
     """Same as POST /api/auth/complete-credentials-check (under /api/ui for environments where auth paths differ)."""
     return _complete_credentials_check_impl(request)
@@ -336,13 +366,13 @@ def _reopen_credentials_impl(request: Request) -> dict[str, str]:
     return {"ok": "true"}
 
 
-@router.post("/api/auth/reopen-credentials", dependencies=[Depends(require_ui_session)])
+@router.post("/api/auth/reopen-credentials", dependencies=[Depends(requires(VIEW))])
 def reopen_credentials(request: Request) -> dict[str, str]:
     """Return to the credentials-first flow (does not clear saved passwords)."""
     return _reopen_credentials_impl(request)
 
 
-@router.post("/api/ui/reopen-credentials-setup", dependencies=[Depends(require_ui_session)])
+@router.post("/api/ui/reopen-credentials-setup", dependencies=[Depends(requires(VIEW))])
 def reopen_credentials_setup(request: Request) -> dict[str, str]:
     """Same as POST /api/auth/reopen-credentials."""
     return _reopen_credentials_impl(request)
@@ -366,19 +396,22 @@ def auth_login(request: Request, body: LoginBody) -> dict[str, str]:
             detail="Too many failed sign-in attempts; try again later",
             headers={"Retry-After": str(wait)},
         )
+    from app.extensions import registry
+
     cfg = load_yaml()
-    ok = check_dashboard_password(body.password, cfg.get("ui") or {})
-    if ok is None:
-        raise HTTPException(
-            status_code=503,
-            detail="ui.password_hash (or ui.password) is not set in config.yaml",
-        )
-    if not ok:
+    try:
+        principal = registry.auth_backend.authenticate(cfg, body.model_dump())
+    except SignInUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except Exception:
+        logger.exception("auth backend failed during sign-in")
+        principal = None
+    if principal is None:
         LOGIN_THROTTLE.record_failure(key)
         logger.warning("dashboard login failed from %s", key)
         raise HTTPException(status_code=401, detail="Invalid password")
     LOGIN_THROTTLE.reset(key)
-    request.session["ui_authenticated"] = True
+    sign_in(request, principal)
     return {"ok": "true"}
 
 
@@ -388,7 +421,7 @@ def auth_logout(request: Request) -> dict[str, str]:
     return {"ok": "true"}
 
 
-@router.get("/api/ui/credentials", dependencies=[Depends(require_ui_session)])
+@router.get("/api/ui/credentials", dependencies=[Depends(requires(SETTINGS_VIEW))])
 def get_credentials() -> dict[str, Any]:
     cfg = load_yaml()
     return {
@@ -397,9 +430,10 @@ def get_credentials() -> dict[str, Any]:
     }
 
 
-@router.put("/api/ui/credentials", dependencies=[Depends(require_ui_session)])
-def put_credentials(body: CredentialsPut) -> dict[str, str]:
+@router.put("/api/ui/credentials", dependencies=[Depends(requires(SETTINGS_EDIT))])
+def put_credentials(request: Request, body: CredentialsPut) -> dict[str, str]:
     cfg = load_yaml()
+    before = {k: dict(cfg.get(k) or {}) for k in ("vmware", "proxmox")}
     if body.vmware is not None:
         vm = cfg.setdefault("vmware", {})
         patch = body.vmware.model_dump(exclude_unset=True)
@@ -430,6 +464,14 @@ def put_credentials(body: CredentialsPut) -> dict[str, str]:
         px.update(patch)
         px.update(kept)
     save_yaml(cfg)
+    # Which settings changed, never their values. The form sends every field.
+    changed: dict[str, list[str]] = {}
+    for section in ("vmware", "proxmox"):
+        after = cfg.get(section) or {}
+        keys = sorted(k for k in set(before[section]) | set(after) if before[section].get(k) != after.get(k))
+        if keys:
+            changed[section] = keys
+    audit.record(request, "settings.credentials", {"changed": changed})
     return {"ok": "true"}
 
 
@@ -516,7 +558,7 @@ def _as_bool_int(v: Any, default: int = 1) -> bool:
         return bool(v)
 
 
-@router.get("/api/ui/proxmox-storages", dependencies=[Depends(require_ui_session)])
+@router.get("/api/ui/proxmox-storages", dependencies=[Depends(requires(VIEW))])
 def list_proxmox_storages(node: str | None = None) -> dict[str, Any]:
     """
     List storages on a Proxmox node (for ZFS/RBD/etc. as migration targets).
@@ -570,7 +612,7 @@ def list_proxmox_storages(node: str | None = None) -> dict[str, Any]:
     return {"node": nod, "storages": storages}
 
 
-@router.get("/api/ui/proxmox-bridges", dependencies=[Depends(require_ui_session)])
+@router.get("/api/ui/proxmox-bridges", dependencies=[Depends(requires(VIEW))])
 def list_proxmox_bridges(node: str | None = None) -> dict[str, Any]:
     """
     Linux ``vmbr*`` bridge names on a node (from ``GET /nodes/{node}/network``), for UI dropdowns.
@@ -1503,7 +1545,7 @@ class GuestImportHintsRequest(BaseModel):
     proxmox_node: str | None = None
 
 
-@router.post("/api/ui/guest-import-hints", dependencies=[Depends(require_ui_session)])
+@router.post("/api/ui/guest-import-hints", dependencies=[Depends(requires(VIEW))])
 def guest_import_hints(body: GuestImportHintsRequest) -> dict[str, Any]:
     """
     Prefetch firmware / guest-profile / vTPM suggestions for the Migrate dialog matrix.
@@ -1520,7 +1562,7 @@ def guest_import_hints(body: GuestImportHintsRequest) -> dict[str, Any]:
     }
 
 
-@router.post("/api/ui/test/vmware", dependencies=[Depends(require_ui_session)])
+@router.post("/api/ui/test/vmware", dependencies=[Depends(requires(SETTINGS_EDIT))])
 def test_vmware(body: VMwareTestOverrides | None = None) -> dict[str, Any]:
     cfg = load_yaml()
     vc = _merge_vmware(cfg.get("vmware") or {}, body)
@@ -1536,7 +1578,7 @@ def test_vmware(body: VMwareTestOverrides | None = None) -> dict[str, Any]:
         return {"ok": False, "message": str(exc)}
 
 
-@router.post("/api/ui/test/proxmox", dependencies=[Depends(require_ui_session)])
+@router.post("/api/ui/test/proxmox", dependencies=[Depends(requires(SETTINGS_EDIT))])
 def test_proxmox(body: ProxmoxTestOverrides | None = None) -> dict[str, Any]:
     cfg = load_yaml()
     px = _merge_proxmox(cfg.get("proxmox") or {}, body)
