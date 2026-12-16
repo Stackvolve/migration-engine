@@ -8,6 +8,11 @@ ui:
   # password_hash: "scrypt$..."
   # Set true when the UI is served over HTTPS (reverse proxy).
   secure_cookie: false
+  # API tokens for scripts and agents (Authorization: Bearer <token>); see README.
+  # api_tokens:
+  #   - name: automation
+  #     token: "<python -c 'import secrets; print(secrets.token_urlsafe(32))'>"
+  #     role: operator   # admin, operator or viewer
 vmware:
   host: "10.0.0.1"
   port: 443

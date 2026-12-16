@@ -51,6 +51,28 @@ python worker.py
 
 Open **http://127.0.0.1:8000/** and sign in with `ui.password`. The footer shows **version** (and optional **build** id from `MIGRATION_ENGINE_GIT_REVISION`). Public JSON: `GET /version`, and `GET /health` (Redis only without a session; config, Proxmox and VMware checks when signed in). `/docs` needs sign-in. Ten failed sign-ins within five minutes from one address get **429** for a while.
 
+## API tokens, roles and the audit log
+
+Scripts and agents call the API with a token from `ui.api_tokens` in the config, sent as `Authorization: Bearer <token>`:
+
+```yaml
+ui:
+  api_tokens:
+    - name: automation        # shown in the audit log as token:automation
+      token: "<at least 24 random characters>"   # python -c "import secrets; print(secrets.token_urlsafe(32))"
+      role: operator          # admin, operator or viewer
+```
+
+| Role | Can |
+| --- | --- |
+| `admin` | everything, including Settings: vCenter and Proxmox credentials, connection tests with new values |
+| `operator` | everything except changing Settings: start migrations and EFI redo jobs, stop jobs |
+| `viewer` | read guests, jobs, logs and the audit log; see Settings with secrets masked |
+
+The dashboard password signs in as `admin`. Each route needs one permission (`view`, `audit.view`, `migrate.run`, `settings.view`, `settings.edit`); a caller without it gets **403**, and the dashboard hides the controls it can't use. Token names must be unique and tokens at least 24 characters, or the config is refused at startup.
+
+Started and stopped migrations and changed settings are written to the **audit log** (Audit page, `GET /audit`) with who did it: `ui-session` for the dashboard password, `token:<name>` for a token. Changed settings are listed by name, never by value. The newest `worker.audit_retain` entries are kept (default 2000).
+
 ## Docker
 
 **Container image (GHCR):** [`ghcr.io/stackvolve/migration-engine`](https://github.com/Stackvolve/migration-engine/pkgs/container/migration-engine) (published on each GitHub release).

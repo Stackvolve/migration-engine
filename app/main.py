@@ -29,11 +29,12 @@ from pyVim.connect import Disconnect, SmartConnect
 from pyVmomi import vim
 from starlette.middleware.sessions import SessionMiddleware
 
-from app import db, jobstore
+from app import audit, db, jobstore
 from app import ui as ui_module
 from app.pve_safety import validate_job_vmid_and_storage
 from app.states import MigrationState
-from app.ui import require_ui_session, router as ui_router
+from app.auth import AUDIT_VIEW, MIGRATE_RUN, VIEW, allowed, authenticate_request, requires
+from app.ui import router as ui_router
 from app.worker import (
     allocate_sequential_free_vmids,
     connect_proxmox,
@@ -620,7 +621,9 @@ app.add_middleware(
     max_age=14 * 24 * 3600,
 )
 
-api = APIRouter(dependencies=[Depends(require_ui_session)])
+# Every route declares its permission with ``requires`` (see app.auth);
+# tests/test_permissions.py fails when one does not.
+api = APIRouter()
 
 _TERMINAL_JOB_STATES = frozenset(
     {
@@ -846,7 +849,7 @@ def _vm_inventory_merge(cfg: dict[str, Any]) -> list[dict[str, Any]]:
         return sorted(pve_rows, key=lambda x: x["name"].lower())
 
 
-@api.get("/vms")
+@api.get("/vms", dependencies=[Depends(requires(VIEW))])
 def list_vms_for_migrate() -> list[dict[str, Any]]:
     cfg = load_config()
     rows = _vm_inventory_merge(cfg)
@@ -1005,7 +1008,7 @@ def _resolve_vm_resources(
     return memory_mb, cores, vlan_out
 
 
-@api.get("/migration-defaults")
+@api.get("/migration-defaults", dependencies=[Depends(requires(VIEW))])
 def migration_defaults(proxmox_node: str | None = None) -> dict[str, Any]:
     """Defaults for the migrate dialog (from config.yaml proxmox section)."""
     cfg = load_config()
@@ -1062,8 +1065,7 @@ def migration_defaults(proxmox_node: str | None = None) -> dict[str, Any]:
     return out
 
 
-@api.post("/jobs", response_model=JobRecord)
-def create_job(body: CreateJobRequest) -> JobRecord:
+def _create_job(body: CreateJobRequest) -> JobRecord:
     cfg = load_config()
     r = redis_client()
     _assert_no_active_migration_for_vm_names([body.vm_name], r, cfg)
@@ -1185,8 +1187,7 @@ def create_job(body: CreateJobRequest) -> JobRecord:
     return _job_record_for_api(cfg, jobstore.get(cfg, job_id))
 
 
-@api.post("/jobs/migrate-selected")
-def migrate_selected(body: MigrateSelectedRequest) -> dict[str, Any]:
+def _migrate_selected(body: MigrateSelectedRequest) -> dict[str, Any]:
     cfg = load_config()
     r = redis_client()
     px = cfg.get("proxmox") or {}
@@ -1447,8 +1448,7 @@ def migrate_selected(body: MigrateSelectedRequest) -> dict[str, Any]:
     }
 
 
-@api.post("/jobs/efi-redo-pending")
-def enqueue_efi_redo_pending(body: EfiRedoEnqueueRequest) -> dict[str, Any]:
+def _enqueue_efi_redo_pending(body: EfiRedoEnqueueRequest) -> dict[str, Any]:
     cfg = load_config()
     r = redis_client()
     px = cfg.get("proxmox") or {}
@@ -1537,8 +1537,7 @@ def enqueue_efi_redo_pending(body: EfiRedoEnqueueRequest) -> dict[str, Any]:
     }
 
 
-@api.post("/jobs/enqueue-from-vcenter")
-def enqueue_from_vcenter(body: VCenterEnqueueRequest) -> dict[str, Any]:
+def _enqueue_from_vcenter(body: VCenterEnqueueRequest) -> dict[str, Any]:
     cfg = load_config()
     if not ui_module.vmware_credentials_configured(cfg):
         raise HTTPException(
@@ -1634,7 +1633,7 @@ def enqueue_from_vcenter(body: VCenterEnqueueRequest) -> dict[str, Any]:
     return {"enqueued": len(job_ids), "job_ids": job_ids}
 
 
-@api.get("/jobs/{job_id}", response_model=JobRecord)
+@api.get("/jobs/{job_id}", response_model=JobRecord, dependencies=[Depends(requires(VIEW))])
 def get_job(job_id: str) -> JobRecord:
     cfg = load_config()
     data = jobstore.get(cfg, job_id)
@@ -1643,8 +1642,7 @@ def get_job(job_id: str) -> JobRecord:
     return _job_record_for_api(cfg, data)
 
 
-@api.post("/jobs/{job_id}/stop", response_model=JobRecord)
-def stop_job(job_id: str) -> JobRecord:
+def _stop_job(job_id: str) -> JobRecord:
     """Request worker cancellation; queued PENDING jobs may be finalised immediately."""
     cfg = load_config()
     r = redis_client()
@@ -1671,7 +1669,7 @@ def stop_job(job_id: str) -> JobRecord:
     return _job_record_for_api(cfg, jobstore.get(cfg, job_id))
 
 
-@api.get("/jobs")
+@api.get("/jobs", dependencies=[Depends(requires(VIEW))])
 def list_jobs(state: str | None = None) -> list[JobRecord]:
     cfg = load_config()
     r = redis_client()
@@ -1683,7 +1681,7 @@ def list_jobs(state: str | None = None) -> list[JobRecord]:
     return sorted(out, key=lambda j: j.created_at or "")
 
 
-@api.get("/jobs/{job_id}/log")
+@api.get("/jobs/{job_id}/log", dependencies=[Depends(requires(VIEW))])
 def get_job_log(job_id: str, limit: int = 200) -> list[dict[str, Any]]:
     cfg = load_config()
     lines = jobstore.read_log(cfg, job_id, limit=limit)
@@ -1881,7 +1879,9 @@ def health(request: Request) -> JSONResponse:
     cached for a few seconds.
     """
     try:
-        require_ui_session(request)
+        principal = authenticate_request(request, ui_module.load_yaml)
+        if not allowed(principal, VIEW):
+            raise HTTPException(status_code=403, detail="Forbidden")
     except HTTPException:
         try:
             redis_client().ping()
@@ -1905,12 +1905,12 @@ def health(request: Request) -> JSONResponse:
     return JSONResponse(status_code=200 if body["status"] == "ok" else 503, content=body)
 
 
-@app.get("/openapi.json", include_in_schema=False, dependencies=[Depends(require_ui_session)])
+@app.get("/openapi.json", include_in_schema=False, dependencies=[Depends(requires(VIEW))])
 def openapi_schema() -> JSONResponse:
     return JSONResponse(app.openapi())
 
 
-@app.get("/docs", include_in_schema=False, dependencies=[Depends(require_ui_session)])
+@app.get("/docs", include_in_schema=False, dependencies=[Depends(requires(VIEW))])
 def api_docs() -> Any:
     from fastapi.openapi.docs import get_swagger_ui_html
 
@@ -1985,6 +1985,52 @@ def dashboard() -> FileResponse:
     if not index.is_file():
         raise HTTPException(status_code=404, detail="Dashboard not found (static/index.html missing)")
     return FileResponse(index)
+
+
+# --- routes that change something: run, then write the audit log ------------------------
+
+
+@api.post("/jobs", response_model=JobRecord, dependencies=[Depends(requires(MIGRATE_RUN))])
+def create_job(request: Request, body: CreateJobRequest) -> JobRecord:
+    result = _create_job(body)
+    audit.record(request, "job.create", {"job_id": result.job_id, "vm_name": result.vm_name, "proxmox_vmid": body.proxmox_vmid})
+    return result
+
+
+@api.post("/jobs/migrate-selected", dependencies=[Depends(requires(MIGRATE_RUN))])
+def migrate_selected(request: Request, body: MigrateSelectedRequest) -> dict[str, Any]:
+    result = _migrate_selected(body)
+    audit.record(request, "jobs.migrate_selected", {"vm_names": list(body.vm_names), "job_ids": list(result.get("job_ids") or [])})
+    return result
+
+
+@api.post("/jobs/efi-redo-pending", dependencies=[Depends(requires(MIGRATE_RUN))])
+def enqueue_efi_redo_pending(request: Request, body: EfiRedoEnqueueRequest) -> dict[str, Any]:
+    result = _enqueue_efi_redo_pending(body)
+    audit.record(request, "jobs.efi_redo", {"vm_names": list(body.vm_names or []), "job_ids": list(result.get("job_ids") or [])})
+    return result
+
+
+@api.post("/jobs/enqueue-from-vcenter", dependencies=[Depends(requires(MIGRATE_RUN))])
+def enqueue_from_vcenter(request: Request, body: VCenterEnqueueRequest) -> dict[str, Any]:
+    result = _enqueue_from_vcenter(body)
+    audit.record(request, "jobs.enqueue_vcenter", {"job_ids": list(result.get("job_ids") or [])})
+    return result
+
+
+@api.post("/jobs/{job_id}/stop", response_model=JobRecord, dependencies=[Depends(requires(MIGRATE_RUN))])
+def stop_job(request: Request, job_id: str) -> JobRecord:
+    result = _stop_job(job_id)
+    audit.record(request, "job.stop", {"job_id": job_id, "state": result.state})
+    return result
+
+
+@api.get("/audit", dependencies=[Depends(requires(AUDIT_VIEW))])
+def list_audit_log(offset: int = 0, limit: int = 100) -> dict[str, Any]:
+    """Operator actions, newest first (who did what, never secrets)."""
+    cfg = load_config()
+    items = audit.list_audit(cfg, offset=offset, limit=limit)
+    return {"items": items, "offset": max(0, offset), "limit": max(1, min(500, limit))}
 
 
 app.include_router(api)
