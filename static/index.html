@@ -98,6 +98,14 @@
     .banner.err { background: #3d1f24; border: 1px solid #6a2d35; color: #ffc9c9; }
     .banner.info { background: #1e2f4a; border: 1px solid #2d4a7a; color: #b8d4ff; }
     #login-panel { max-width: 22rem; margin: 4rem auto; }
+    #login-sso { color: var(--accent); font-size: 0.85rem; align-self: center; }
+    #nav-extensions { display: contents; }
+    /* Add-on links look like the header buttons. */
+    a.ext-nav {
+      background: var(--border); color: var(--text); border-radius: 6px;
+      padding: 0.5rem 1rem; font-weight: 500; font-size: 0.875rem;
+    }
+    #nav-extensions.hidden { display: none; }
     .hint { font-size: 0.8rem; color: var(--muted); margin-top: -0.35rem; margin-bottom: 0.75rem; }
     .inline { display: flex; align-items: center; gap: 0.5rem; margin-bottom: 0.75rem; }
     nav.actions a.nav, nav.actions button.nav {
@@ -484,12 +492,17 @@
     <main>
       <div class="card" id="login-panel">
         <h2>Sign in</h2>
-        <p class="hint">Use the password from <code>ui.password</code> in <code>config.yaml</code>.</p>
+        <p class="hint" id="login-hint">Use the password from <code>ui.password</code> in <code>config.yaml</code>.</p>
         <div id="login-banner" class="banner err"></div>
+        <div id="login-username-row" class="hidden">
+          <label for="login-username">Username</label>
+          <input type="text" id="login-username" autocomplete="username" />
+        </div>
         <label for="login-password">Password</label>
         <input type="password" id="login-password" autocomplete="current-password" />
         <div class="actions">
           <button type="button" class="primary" id="btn-login">Sign in</button>
+          <a class="hidden" id="login-sso" href="#">Sign in with SSO</a>
         </div>
       </div>
       <footer class="app-footer" aria-label="Application version and related projects">
@@ -513,6 +526,7 @@
         <button type="button" class="secondary nav" id="nav-jobs">Migrations</button>
         <button type="button" class="secondary nav needs-audit-view" id="nav-audit">Audit</button>
         <button type="button" class="secondary nav needs-settings-view" id="nav-credentials">Settings</button>
+        <span id="nav-extensions" class="hidden" aria-label="Extensions"></span>
         <button type="button" class="secondary" id="btn-help" title="Overview and features">Help</button>
         <button type="button" class="secondary" id="btn-logout">Sign out</button>
       </nav>
@@ -1495,6 +1509,35 @@
       document.querySelectorAll("[data-needs]").forEach((el) => {
         el.classList.add("needs-" + el.getAttribute("data-needs"));
       });
+    }
+
+    // Sign-in form from the auth backend (an add-on may ask for a username or offer SSO).
+    function applyLoginForm(login) {
+      const form = login || {};
+      const fields = form.fields || ["password"];
+      document.getElementById("login-username-row").classList.toggle("hidden", !fields.includes("username"));
+      if (form.hint) document.getElementById("login-hint").textContent = form.hint;
+      const sso = document.getElementById("login-sso");
+      const ssoUrl = String(form.sso_url || "");
+      // Same-origin paths only: the URL comes from the server's auth backend.
+      const usable = ssoUrl.startsWith("/") && !ssoUrl.startsWith("//");
+      sso.classList.toggle("hidden", !usable);
+      if (usable) sso.setAttribute("href", ssoUrl);
+    }
+
+    // Header links added by add-ons, already filtered by the caller's permissions.
+    function renderExtensionNav(items) {
+      const box = document.getElementById("nav-extensions");
+      box.replaceChildren();
+      const list = (items || []).filter((i) => String(i.url || "").startsWith("/") && !String(i.url).startsWith("//"));
+      list.forEach((item) => {
+        const a = document.createElement("a");
+        a.className = "secondary nav ext-nav";
+        a.href = item.url;
+        a.textContent = item.label;
+        box.appendChild(a);
+      });
+      box.classList.toggle("hidden", list.length === 0);
     }
 
     let auditOffset = 0;
@@ -2593,12 +2636,14 @@
       const health = document.getElementById("health-strip");
       if (st.authenticated) {
         applyPermissions(st.permissions);
+        renderExtensionNav(st.nav);
         show(login, false);
         show(app, true);
         show(health, true);
         refreshHealthStrip();
         await applyGate();
       } else {
+        applyLoginForm(st.login);
         show(login, true);
         show(app, false);
         show(health, false);
@@ -2715,9 +2760,13 @@
 
     document.getElementById("btn-login").onclick = async () => {
       const pw = document.getElementById("login-password").value;
+      const creds = { password: pw };
+      if (!document.getElementById("login-username-row").classList.contains("hidden")) {
+        creds.username = document.getElementById("login-username").value;
+      }
       const b = document.getElementById("login-banner");
       try {
-        await api("/api/auth/login", { method: "POST", body: JSON.stringify({ password: pw }) });
+        await api("/api/auth/login", { method: "POST", body: JSON.stringify(creds) });
         banner(b, "", "");
         await refreshAuth();
       } catch (e) {

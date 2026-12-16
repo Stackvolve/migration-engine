@@ -2516,6 +2516,10 @@ def worker_loop(cfg: dict[str, Any]) -> None:
     from app import db
 
     db.prepare(cfg, r)
+    from app import extensions
+
+    # Add-ons may add audit sinks or other hooks the worker uses.
+    extensions.load_extensions(None)
     q = cfg["redis"]["queue_key"]
     wcfg = cfg.get("worker") or {}
     try:
