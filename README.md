@@ -98,7 +98,7 @@ Each worker claims the jobs it runs and renews the claims while it is alive. If 
 | State when interrupted | `resume` (default) | `fail` |
 |---|---|---|
 | PENDING, or IMPORTING still waiting for a permit | queued again | FAILED |
-| SATA_BOOT, DRIVER_CHECK, EFI_REDO | queued again; continues from that step | FAILED |
+| PREPARE_BOOT, DRIVER_CHECK, EFI_REDO | queued again; continues from that step | FAILED |
 | IMPORTING (VM shell created or disk import running) | FAILED, with the VMID and node to check | FAILED |
 
 A job marked FAILED this way says which VMID to check in Proxmox before you run it again. PENDING jobs that are missing from the Redis queue (for example after Redis lost its data) are queued again in both modes.

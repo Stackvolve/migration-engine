@@ -48,7 +48,7 @@ worker:
   claim_lease_sec: 90
 ```
 
-- `on_restart: resume` (default): a job interrupted while PENDING, while waiting for an import permit, or after the disk import (SATA_BOOT, DRIVER_CHECK, EFI_REDO) is queued again and continues from its step. A job interrupted during the disk import is marked FAILED with the VMID and node to check, because a half-created VM can't be redone safely.
+- `on_restart: resume` (default): a job interrupted while PENDING, while waiting for an import permit, or after the disk import (PREPARE_BOOT, DRIVER_CHECK, EFI_REDO) is queued again and continues from its step. A job interrupted during the disk import is marked FAILED with the VMID and node to check, because a half-created VM can't be redone safely.
 - `on_restart: fail`: every interrupted job is marked FAILED.
 - `claim_lease_sec`: how long after a worker stops a job claim or import permit lapses. Recovery runs about every 30 to 55 s, so an interrupted job is handled within `claim_lease_sec` plus about a minute.
 
@@ -75,6 +75,10 @@ Nothing to do. An unreachable vCenter no longer freezes the dashboard:
 ### DRIVER_CHECK: the guest agent answering is enough
 
 2.x failed a job when the guest had no IPv4 address within `worker.guest_agent_ip_timeout_sec` (30 minutes by default), even though the guest booted fine. Now the job passes once qemu-guest-agent answers, waits `worker.guest_agent_ipv4_grace_sec` (default 120) for an IPv4, and otherwise completes with a warning and no guest IP. The job log shows progress every minute while it waits. To keep the 2.x rule, set `worker.require_guest_ipv4: true`.
+
+### SATA_BOOT is now PREPARE_BOOT
+
+The stage between the disk import and the first boot is renamed. It never booted on SATA in the direct-SCSI flow: it takes the pre-boot snapshot, sets memory and cores, the `scsi0` flags, the virtio NIC and the boot order. A job stored as `SATA_BOOT` (for example interrupted during the upgrade) continues as `PREPARE_BOOT`. Scripts that match on the state name need the new one. The unused settings `worker.pre_scsi_swap_scratch_disk_size` and `worker.post_scsi_swap_guest_agent_timeout_sec` are gone from the example config; leaving them in your config does no harm.
 
 ### Troubleshooting
 

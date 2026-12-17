@@ -1416,14 +1416,15 @@
     const MIGRATION_STATES = [
       "PENDING",
       "IMPORTING",
-      "SATA_BOOT",
+      "PREPARE_BOOT",
       "DRIVER_CHECK",
       "COMPLETED",
     ];
     const JOBS_POLL_VISIBLE_MS = 5000;
     const JOBS_POLL_HIDDEN_MS = 20000;
     function stateLabel(name) {
-      if (name === "SATA_BOOT") return "PRE_BOOT_CHECK";
+      // Old name of PREPARE_BOOT (jobs stored before 3.0).
+      if (name === "SATA_BOOT") return "PREPARE_BOOT";
       if (name === "SCSI_SWAP") return "SCSI_SWAP (legacy)";
       if (name === "HORIZON_CONFIG") return "HORIZON_CONFIG (legacy)";
       if (name === "EFI_REDO") return "EFI_REDO";
