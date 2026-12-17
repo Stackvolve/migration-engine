@@ -26,6 +26,23 @@ WITH_IP = {
     ]
 }
 
+# Windows guest whose new NIC got no DHCP lease: only a self-assigned address.
+WINDOWS_APIPA = {
+    "result": [
+        {
+            "name": "Ethernet 2",
+            "ip-addresses": [
+                {"ip-address-type": "ipv6", "ip-address": "fe80::1c2d:3e4f:5a6b:7c8d"},
+                {"ip-address-type": "ipv4", "ip-address": "169.254.184.81"},
+            ],
+        },
+        {
+            "name": "Loopback Pseudo-Interface 1",
+            "ip-addresses": [{"ip-address-type": "ipv4", "ip-address": "127.0.0.1"}],
+        },
+    ]
+}
+
 
 class Clock:
     def __init__(self) -> None:
@@ -179,3 +196,38 @@ def test_config_accepts_new_settings() -> None:
     cfg["worker"]["guest_agent_ipv4_grace_sec"] = -1
     with pytest.raises(Exception, match="guest_agent_ipv4_grace_sec"):
         validate_loaded_config(cfg)
+
+
+def test_link_local_is_not_a_guest_ip() -> None:
+    assert worker.extract_guest_ipv4(WINDOWS_APIPA) is None
+    assert worker.guest_interfaces_without_ipv4(WINDOWS_APIPA) == ["Ethernet 2"]
+    assert worker.guest_link_local_ipv4s(WINDOWS_APIPA) == ["169.254.184.81"]
+    mixed = {
+        "result": [
+            {"name": "eth0", "ip-addresses": [
+                {"ip-address-type": "ipv4", "ip-address": "169.254.1.2"},
+                {"ip-address-type": "ipv4", "ip-address": "10.1.2.3"},
+            ]},
+        ]
+    }
+    assert worker.extract_guest_ipv4(mixed) == "10.1.2.3"
+    assert worker.guest_interfaces_without_ipv4(mixed) == []
+
+
+def test_usable_ipv4() -> None:
+    assert worker.usable_ipv4("10.1.2.3")
+    assert worker.usable_ipv4("192.168.1.10/24")
+    assert not worker.usable_ipv4("127.0.0.1")
+    assert not worker.usable_ipv4("169.254.184.81")
+    assert not worker.usable_ipv4("0.0.0.0")
+    assert not worker.usable_ipv4("not-an-ip")
+
+
+def test_link_local_only_warns_and_continues(logs: list[tuple[str, str]]) -> None:
+    clock = Clock()
+    px = FakeProxmox([], then=WINDOWS_APIPA)
+    assert _wait(_cfg(), px, clock) is None
+    level, msg = logs[-1]
+    assert level == "WARNING"
+    assert "no IPv4 address on Ethernet 2" in msg
+    assert "only self-assigned 169.254.184.81" in msg

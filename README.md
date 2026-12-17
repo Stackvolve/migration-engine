@@ -115,7 +115,7 @@ This automation assumes Windows guests are prepared before migration:
 
 ### Guest IP after migration
 
-The migrated VM gets a virtio NIC with a new MAC address, and Linux renames the interface (for example `ens192` becomes `enp6s18`). A guest whose network config names the old interface, or a DHCP reservation for the old MAC, comes up without an address. The job then waits `worker.guest_agent_ipv4_grace_sec` (default 120) for an IPv4, logs a warning naming the interfaces without one, and completes without a guest IP. To prepare Linux guests, configure the network by match rather than by name (for example systemd-networkd `[Match] Name=en*`). Set `worker.require_guest_ipv4: true` to fail the job instead.
+The migrated VM gets a virtio NIC with a new MAC address, and Linux renames the interface (for example `ens192` becomes `enp6s18`). A guest whose network config names the old interface, or a DHCP reservation for the old MAC, comes up without an address. The job then waits `worker.guest_agent_ipv4_grace_sec` (default 120) for an IPv4, logs a warning naming the interfaces without one, and completes without a guest IP. A self-assigned `169.254.x.x` address (Windows gives one to a NIC with no DHCP lease or static setting) does not count as an IP; the warning names it. To prepare Linux guests, configure the network by match rather than by name (for example systemd-networkd `[Match] Name=en*`). Set `worker.require_guest_ipv4: true` to fail the job instead.
 
 Reference guide used by the team for this prep workflow:
 

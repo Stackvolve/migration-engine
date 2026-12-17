@@ -12,6 +12,7 @@ worker crashed or was killed) are handled by ``recover_interrupted_jobs`` (``wor
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 import os
 import re
@@ -1181,38 +1182,8 @@ def wait_vm_stopped(
     raise TimeoutError(f"VM {vmid} did not stop within {timeout_sec}s")
 
 
-def extract_guest_ipv4(agent_payload: Any) -> str | None:
-    """Parse qemu-guest-agent network-get-interfaces result."""
-    if not agent_payload:
-        return None
-    data = agent_payload
-    if isinstance(data, dict) and "data" in data:
-        data = data["data"]
-    if isinstance(data, dict) and "result" in data:
-        data = data["result"]
-    if not isinstance(data, list):
-        return None
-    for iface in data:
-        if not isinstance(iface, dict):
-            continue
-        addrs = iface.get("ip-addresses") or iface.get("ip_addresses")
-        if not isinstance(addrs, list):
-            continue
-        for addr in addrs:
-            if not isinstance(addr, dict):
-                continue
-            ip_type = addr.get("ip-address-type") or addr.get("ip_address_type")
-            if ip_type not in (None, "ipv4"):
-                continue
-            ip = addr.get("ip-address") or addr.get("ip_address")
-            if not ip or ip.startswith("127."):
-                continue
-            return str(ip)
-    return None
-
-
-def guest_interfaces_without_ipv4(agent_payload: Any) -> list[str]:
-    """Names of non-loopback interfaces in a network-get-interfaces result that have no IPv4."""
+def _agent_interfaces(agent_payload: Any) -> list[dict[str, Any]]:
+    """The interface list of a qemu-guest-agent network-get-interfaces result."""
     data = agent_payload
     if isinstance(data, dict) and "data" in data:
         data = data["data"]
@@ -1220,24 +1191,74 @@ def guest_interfaces_without_ipv4(agent_payload: Any) -> list[str]:
         data = data["result"]
     if not isinstance(data, list):
         return []
+    return [i for i in data if isinstance(i, dict)]
+
+
+def _iface_ipv4s(iface: dict[str, Any]) -> list[str]:
+    addrs = iface.get("ip-addresses") or iface.get("ip_addresses") or []
+    if not isinstance(addrs, list):
+        return []
+    out: list[str] = []
+    for addr in addrs:
+        if not isinstance(addr, dict):
+            continue
+        if (addr.get("ip-address-type") or addr.get("ip_address_type")) not in (None, "ipv4"):
+            continue
+        ip = addr.get("ip-address") or addr.get("ip_address")
+        if ip:
+            out.append(str(ip))
+    return out
+
+
+def _is_loopback_iface(iface: dict[str, Any]) -> bool:
+    name = str(iface.get("name") or "").strip()
+    if name == "lo" or name.lower().startswith("loopback"):
+        return True
+    return any(ip.startswith("127.") for ip in _iface_ipv4s(iface))
+
+
+def usable_ipv4(ip: str) -> bool:
+    """A routable guest IPv4: not loopback, not link-local (169.254.0.0/16, which
+    a guest assigns itself when its NIC has no DHCP lease or static setting)."""
+    try:
+        addr = ipaddress.IPv4Address(ip.split("/")[0].strip())
+    except ValueError:
+        return False
+    return not (addr.is_loopback or addr.is_link_local or addr.is_unspecified)
+
+
+def extract_guest_ipv4(agent_payload: Any) -> str | None:
+    """First usable IPv4 in a qemu-guest-agent network-get-interfaces result."""
+    for iface in _agent_interfaces(agent_payload):
+        for ip in _iface_ipv4s(iface):
+            if usable_ipv4(ip):
+                return ip
+    return None
+
+
+def guest_interfaces_without_ipv4(agent_payload: Any) -> list[str]:
+    """Names of non-loopback interfaces that have no usable IPv4 (none, or only link-local)."""
     names: list[str] = []
-    for iface in data:
-        if not isinstance(iface, dict):
-            continue
+    for iface in _agent_interfaces(agent_payload):
         name = str(iface.get("name") or "").strip()
-        if not name or name == "lo":
+        if not name or _is_loopback_iface(iface):
             continue
-        addrs = iface.get("ip-addresses") or iface.get("ip_addresses") or []
-        has_v4 = any(
-            isinstance(a, dict)
-            and (a.get("ip-address-type") or a.get("ip_address_type")) in (None, "ipv4")
-            and not str(a.get("ip-address") or a.get("ip_address") or "").startswith("127.")
-            and (a.get("ip-address") or a.get("ip_address"))
-            for a in addrs
-        )
-        if not has_v4:
+        if not any(usable_ipv4(ip) for ip in _iface_ipv4s(iface)):
             names.append(name)
     return names
+
+
+def guest_link_local_ipv4s(agent_payload: Any) -> list[str]:
+    """Self-assigned 169.254.x.x addresses in a network-get-interfaces result."""
+    out: list[str] = []
+    for iface in _agent_interfaces(agent_payload):
+        for ip in _iface_ipv4s(iface):
+            try:
+                if ipaddress.IPv4Address(ip.split("/")[0].strip()).is_link_local:
+                    out.append(ip)
+            except ValueError:
+                continue
+    return out
 
 
 def _sleep_with_cancel(
@@ -1298,6 +1319,7 @@ def _wait_guest_agent(
     agent_up_at: float | None = None
     last_error = ""
     no_v4: list[str] = []
+    link_local: list[str] = []
     while True:
         if cancel_poll is not None:
             cr, ccfg, jid, stg = cancel_poll
@@ -1315,6 +1337,7 @@ def _wait_guest_agent(
             if ip:
                 return ip
             no_v4 = guest_interfaces_without_ipv4(raw)
+            link_local = guest_link_local_ipv4s(raw)
             if agent_up_at is None:
                 agent_up_at = clock()
                 if require_ip:
@@ -1328,6 +1351,11 @@ def _wait_guest_agent(
                 "WARNING",
                 "guest agent is up but the guest has no IPv4 address"
                 + (f" on {', '.join(no_v4)}" if no_v4 else "")
+                + (
+                    f" (only self-assigned {', '.join(link_local)}: the new NIC got no DHCP lease or static setting)"
+                    if link_local
+                    else ""
+                )
                 + ". Its network config probably names the old NIC: VMware NICs (for example ens192)"
                 " are renamed when they become virtio (for example enp6s18). Continuing without a guest IP;"
                 " fix the guest's network config.",
