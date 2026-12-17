@@ -1000,63 +1000,85 @@ def _normalize_pve_tags(raw: Any) -> list[str]:
     return out
 
 
-def _post_migration_tags(cfg: dict[str, Any], *, firmware: str = "uefi") -> list[str]:
-    """
-    Tags to apply when migration reaches COMPLETED.
-    - proxmox.post_migrate_tags unset -> default tracking tags.
-    - proxmox.post_migrate_tags empty string / [] -> disable tagging.
-    - SeaBIOS guests never get efi-redo-pending (EFI redo is UEFI-only).
-    """
-    px = cfg.get("proxmox") or {}
-    if "post_migrate_tags" not in px:
-        tags = ["migrated", "efi-redo-pending"]
-    else:
-        tags = _normalize_pve_tags(px.get("post_migrate_tags"))
-    if _normalize_firmware(firmware) == "seabios":
-        tags = [t for t in tags if t.lower() != "efi-redo-pending"]
-    return tags
+STATUS_TAG_BASE = "migration-engine"
+STATUS_TAG_STATES = ("completed", "failed", "cancelled")
 
 
-def _apply_post_migration_tags(
-    r: redis.Redis,
-    cfg: dict[str, Any],
+def status_tags_enabled(cfg: dict[str, Any]) -> bool:
+    """``proxmox.status_tags`` (default true): tag the VMs this engine creates."""
+    raw = (cfg.get("proxmox") or {}).get("status_tags", True)
+    if isinstance(raw, str):
+        return raw.strip().lower() not in ("0", "false", "no", "off", "")
+    return bool(raw)
+
+
+def _post_migration_tags(cfg: dict[str, Any]) -> list[str]:
+    """Extra tags from ``proxmox.post_migrate_tags``, added when a migration completes (default none)."""
+    return _normalize_pve_tags((cfg.get("proxmox") or {}).get("post_migrate_tags"))
+
+
+def merge_status_tags(existing: list[str], status: str, extra: list[str] | None = None) -> list[str]:
+    """``existing`` with ``migration-engine`` and ``migration-engine-<status>``.
+
+    An earlier status tag of this engine is replaced; every other tag is kept.
+    """
+    old = {f"{STATUS_TAG_BASE}-{s}" for s in STATUS_TAG_STATES}
+    kept = [t for t in existing if t.lower() not in old]
+    return _normalize_pve_tags([*kept, STATUS_TAG_BASE, f"{STATUS_TAG_BASE}-{status}", *(extra or [])])
+
+
+def apply_status_tags(
     proxmox: ProxmoxAPI,
-    job_id: str,
+    cfg: dict[str, Any],
     node: str,
     vmid: int,
-    stage: str,
+    status: str,
     *,
-    firmware: str = "uefi",
+    log: Callable[[str, str], None],
+    extra: list[str] | None = None,
 ) -> None:
-    """Best-effort VM tag update to track post-migration operator actions."""
-    wanted = _post_migration_tags(cfg, firmware=firmware)
-    if not wanted:
-        append_log(r, cfg, job_id, "INFO", stage, "post-migration VM tagging disabled by config")
+    """Best effort: set the VM's status tag. A failure is logged, never raised."""
+    if not status_tags_enabled(cfg) and not extra:
         return
-    cfg_now = get_qemu_config(proxmox, node, vmid)
-    existing = _normalize_pve_tags(cfg_now.get("tags"))
-    merged = _normalize_pve_tags([*existing, *wanted])
-    if [x.lower() for x in merged] == [x.lower() for x in existing]:
-        append_log(
-            r,
-            cfg,
-            job_id,
-            "INFO",
-            stage,
-            f"post-migration VM tags already present: {';'.join(merged)}",
-        )
+    try:
+        existing = _normalize_pve_tags(get_qemu_config(proxmox, node, vmid).get("tags"))
+        if status_tags_enabled(cfg):
+            wanted = merge_status_tags(existing, status, extra)
+        else:
+            wanted = _normalize_pve_tags([*existing, *(extra or [])])
+        if [t.lower() for t in wanted] == [t.lower() for t in existing]:
+            return
+        resp = proxmox.nodes(node).qemu(vmid).config.post(tags=";".join(wanted))
+        pve_check_api_response(resp, "set VM tags")
+        wait_if_async(proxmox, cfg, node, resp, cancel_poll=None)
+        log("INFO", f"VM {vmid} tags: {';'.join(wanted)}")
+    except Exception as exc:
+        log("WARNING", f"could not set the tags of VM {vmid} (continuing): {exc}")
+
+
+def tag_job_vm(r: redis.Redis, cfg: dict[str, Any], proxmox: ProxmoxAPI | None, job_id: str, status: str) -> None:
+    """Set the end-state tag on the VM this job created (nothing if it created none)."""
+    data = jobstore.get(cfg, job_id)
+    if (data.get("vm_created") or "").strip() != "1":
         return
-    resp = proxmox.nodes(node).qemu(vmid).config.post(tags=";".join(merged))
-    pve_check_api_response(resp, "set post-migration VM tags")
-    wait_if_async(proxmox, cfg, node, resp, cancel_poll=None)
-    append_log(
-        r,
-        cfg,
-        job_id,
-        "INFO",
-        stage,
-        f"post-migration VM tags applied: {';'.join(merged)}",
-    )
+    node = str(data.get("proxmox_node") or "").strip()
+    try:
+        vmid = int(data.get("proxmox_vmid") or 0)
+    except (TypeError, ValueError):
+        return
+    if not node or not vmid:
+        return
+    stage = data.get("state") or status.upper()
+
+    def log(level: str, msg: str) -> None:
+        append_log(r, cfg, job_id, level, stage, msg)
+
+    try:
+        px = proxmox if proxmox is not None else connect_proxmox(cfg)
+    except Exception as exc:
+        log("WARNING", f"could not reach Proxmox to tag VM {vmid}: {exc}")
+        return
+    apply_status_tags(px, cfg, node, vmid, status, log=log)
 
 
 def _pve_error_text(exc: BaseException) -> str:
@@ -1704,8 +1726,10 @@ def stage_import_vmdk_scsi0(
             agent="enabled=1",
             balloon=0,
             **{"allow-ksm": 0},
+            **({"tags": STATUS_TAG_BASE} if status_tags_enabled(cfg) else {}),
         )
         pve_check_api_response(resp, "qemu create")
+        jobstore.update_fields(cfg, job_id, {"vm_created": "1"})
 
     hardware_change(
         r,
@@ -2131,81 +2155,6 @@ def stage_driver_check_agent_ip(
     return ip
 
 
-def stage_efi_redo_tagged_vm(
-    r: redis.Redis,
-    cfg: dict[str, Any],
-    proxmox: ProxmoxAPI,
-    job_id: str,
-    node: str,
-    vmid: int,
-    storage: str,
-) -> None:
-    stage = MigrationState.EFI_REDO.value
-    cancel = (r, cfg, job_id, stage)
-    px = cfg.get("proxmox") or {}
-    pending_tag = str(px.get("efi_redo_pending_tag") or "efi-redo-pending").strip()
-    migrated_tag = str(px.get("efi_redo_migrated_tag") or "migrated").strip()
-    done_tag = str(px.get("efi_redo_done_tag") or "efi-redo-done").strip()
-
-    cfg_now = get_qemu_config(proxmox, node, vmid)
-    current_tags = _normalize_pve_tags(cfg_now.get("tags"))
-    lower = {t.lower() for t in current_tags}
-    need = [t for t in (migrated_tag, pending_tag) if t]
-    missing = [t for t in need if t.lower() not in lower]
-    if missing:
-        raise RuntimeError(
-            "EFI redo workflow requires VM tags: "
-            + ", ".join(need)
-            + f" (missing: {', '.join(missing)})"
-        )
-
-    def ensure_stopped() -> None:
-        shutdown_or_stop_vm_retrying(
-            proxmox,
-            cfg,
-            node,
-            vmid,
-            cancel_poll=cancel,
-            log_callback=lambda m: append_log(r, cfg, job_id, "INFO", stage, m),
-        )
-        wait_vm_stopped(proxmox, node, vmid, timeout_sec=600, poll=2, cancel_poll=cancel)
-
-    hardware_change(r, cfg, job_id, stage, "ensure_vm_stopped", ensure_stopped)
-
-    def recreate_efidisk() -> None:
-        cfg_live = get_qemu_config(proxmox, node, vmid)
-        cur = (cfg_live.get("efidisk0") or "").strip()
-        if cur:
-            append_log(r, cfg, job_id, "INFO", stage, f"remove existing efidisk0: {cur}")
-            resp_del = proxmox.nodes(node).qemu(vmid).config.post(delete="efidisk0")
-            pve_check_api_response(resp_del, "delete efidisk0")
-            wait_if_async(proxmox, cfg, node, resp_del, cancel_poll=cancel)
-        fmt = _efi_tpm_disk_format(px)
-        efispec = f"{storage}:1,format={fmt},efitype=4m,pre-enrolled-keys=1"
-        append_log(r, cfg, job_id, "INFO", stage, f"attach new efidisk0: {efispec}")
-        resp_add = proxmox.nodes(node).qemu(vmid).config.post(efidisk0=efispec)
-        pve_check_api_response(resp_add, "attach replacement efidisk0")
-        wait_if_async(proxmox, cfg, node, resp_add, cancel_poll=cancel)
-
-    hardware_change(r, cfg, job_id, stage, "recreate_efidisk0", recreate_efidisk)
-
-    def update_tags() -> None:
-        cfg_live = get_qemu_config(proxmox, node, vmid)
-        tags = _normalize_pve_tags(cfg_live.get("tags"))
-        kept = [t for t in tags if t.lower() != pending_tag.lower()]
-        if done_tag and all(t.lower() != done_tag.lower() for t in kept):
-            kept.append(done_tag)
-        if kept:
-            resp = proxmox.nodes(node).qemu(vmid).config.post(tags=";".join(kept))
-        else:
-            resp = proxmox.nodes(node).qemu(vmid).config.post(delete="tags")
-        pve_check_api_response(resp, "update EFI redo tags")
-        wait_if_async(proxmox, cfg, node, resp, cancel_poll=cancel)
-        append_log(r, cfg, job_id, "INFO", stage, f"updated VM tags after EFI redo: {';'.join(kept)}")
-
-    hardware_change(r, cfg, job_id, stage, "update_efi_redo_tags", update_tags)
-
-
 def _finish_migration_success(
     r: redis.Redis,
     cfg: dict[str, Any],
@@ -2217,27 +2166,17 @@ def _finish_migration_success(
     firmware: str,
     log_stage: str,
 ) -> None:
-    """Apply post-migration tags and mark the job COMPLETED."""
-    try:
-        _apply_post_migration_tags(
-            r,
-            cfg,
-            proxmox,
-            job_id,
-            node,
-            vmid,
-            log_stage,
-            firmware=firmware,
-        )
-    except Exception as tag_exc:
-        append_log(
-            r,
-            cfg,
-            job_id,
-            "WARNING",
-            log_stage,
-            f"post-migration VM tags failed (continuing): {tag_exc}",
-        )
+    """Tag the VM and mark the job COMPLETED."""
+    jobstore.update_fields(cfg, job_id, {"vm_created": "1"})
+    apply_status_tags(
+        proxmox,
+        cfg,
+        node,
+        vmid,
+        "completed",
+        log=lambda level, msg: append_log(r, cfg, job_id, level, log_stage, msg),
+        extra=_post_migration_tags(cfg),
+    )
     set_state(r, cfg, job_id, MigrationState.COMPLETED)
     append_log(
         r,
@@ -2303,24 +2242,13 @@ def process_job(
 
     try:
         if job_kind == "efi_redo":
-            if state == MigrationState.PENDING:
-                set_state(r, cfg, job_id, MigrationState.EFI_REDO)
-            data = jobstore.get(cfg, job_id)
-            state = MigrationState(data.get("state", MigrationState.EFI_REDO.value))
-            if state in (MigrationState.CANCELLED, MigrationState.FAILED):
-                return
-            if state == MigrationState.EFI_REDO:
-                stage_efi_redo_tagged_vm(
-                    r,
-                    cfg,
-                    proxmox,
-                    job_id,
-                    node,
-                    vmid,
-                    storage,
-                )
-                set_state(r, cfg, job_id, MigrationState.COMPLETED)
-                append_log(r, cfg, job_id, "INFO", MigrationState.COMPLETED.value, "efi redo workflow finished")
+            fail_job(
+                r,
+                cfg,
+                job_id,
+                state.value,
+                RuntimeError("the EFI redo workflow was removed in 3.0.0; this job was not run"),
+            )
             return
 
         if state in (MigrationState.PENDING, MigrationState.IMPORTING):
@@ -2334,6 +2262,7 @@ def process_job(
                     bucket=None,
                     permit_state="NONE",
                 )
+                jobstore.update_fields(cfg, job_id, {"vm_created": "1"})
                 stage_preimported_disk_to_scsi0(
                     r,
                     cfg,
@@ -2479,6 +2408,7 @@ def process_job(
         data = jobstore.get(cfg, job_id)
         state = MigrationState(data.get("state", MigrationState.PREPARE_BOOT.value))
         if state in (MigrationState.CANCELLED, MigrationState.FAILED):
+            _tag_ended_job(r, cfg, proxmox, job_id)
             return
 
         if state == MigrationState.SATA_BOOT:
@@ -2506,6 +2436,7 @@ def process_job(
         data = jobstore.get(cfg, job_id)
         state = MigrationState(data.get("state", MigrationState.DRIVER_CHECK.value))
         if state in (MigrationState.CANCELLED, MigrationState.FAILED):
+            _tag_ended_job(r, cfg, proxmox, job_id)
             return
 
         if state == MigrationState.DRIVER_CHECK:
@@ -2568,9 +2499,18 @@ def process_job(
 
     except MigrationAborted:
         log.info("Job %s stopped or aborted after a failed stage", job_id)
+        _tag_ended_job(r, cfg, proxmox, job_id)
     except Exception as exc:
         fail_job(r, cfg, job_id, "unhandled", exc)
         log.exception("Unhandled failure for job %s", job_id)
+        _tag_ended_job(r, cfg, proxmox, job_id)
+
+
+def _tag_ended_job(r: redis.Redis, cfg: dict[str, Any], proxmox: ProxmoxAPI | None, job_id: str) -> None:
+    state = (jobstore.get_field(cfg, job_id, "state") or "").strip()
+    status = {MigrationState.FAILED.value: "failed", MigrationState.CANCELLED.value: "cancelled"}.get(state)
+    if status:
+        tag_job_vm(r, cfg, proxmox, job_id, status)
 
 
 def run_claimed_job(r: redis.Redis, cfg: dict[str, Any], job_id: str, worker_id: str) -> None:
@@ -2604,7 +2544,6 @@ _RESUMABLE_STATES = (
     MigrationState.DRIVER_CHECK.value,
     MigrationState.SCSI_SWAP.value,
     MigrationState.HORIZON_CONFIG.value,
-    MigrationState.EFI_REDO.value,
 )
 
 
@@ -2661,6 +2600,7 @@ def _fail_interrupted(r: redis.Redis, cfg: dict[str, Any], job_id: str, data: di
             "updated_at": utc_now_iso(),
         },
     )
+    tag_job_vm(r, cfg, None, job_id, "failed")
 
 
 def recover_interrupted_jobs(
@@ -2674,7 +2614,7 @@ def recover_interrupted_jobs(
 
     With ``worker.on_restart: resume`` (default) a job goes back on the queue
     and continues from its recorded state when it is PENDING, waiting for an
-    import permit, or past the disk import (boot, driver check, EFI redo). A
+    import permit, or past the disk import (boot, driver check). A
     job interrupted during the disk import is marked FAILED with the VMID to
     check, since a half-created VM or disk can't be redone safely. With
     ``fail`` every interrupted job is marked FAILED.

@@ -545,14 +545,6 @@
             <button type="button" class="secondary" id="btn-select-all-vms">Select all</button>
             <button type="button" class="secondary" id="btn-clear-vm-selection">Clear selection</button>
             <button type="button" class="primary" id="btn-open-migrate-modal" data-needs="migrate-run" disabled>Migrate selected…</button>
-            <button
-              type="button"
-              class="secondary"
-              id="btn-enqueue-efi-redo"
-              title="If VMs are selected, only those are considered. With no selection, all cluster VMs tagged migrated+efi-redo-pending are considered."
-            >
-              Enqueue EFI redo (tagged)
-            </button>
           </div>
           <div id="vm-list-status" class="hint"></div>
           <div style="overflow-x: auto;">
@@ -2127,49 +2119,6 @@
       return [...document.querySelectorAll("#vm-tbody tr")].filter((tr) => tr.querySelector("input:checked")).map((tr) => tr.dataset.vmName);
     }
 
-    async function enqueueEfiRedoTagged() {
-      const gb = document.getElementById("global-banner");
-      const names = getSelectedVmNames();
-      const scope = names.length
-        ? names.length + " selected VM(s)"
-        : "all cluster VMs tagged migrated + efi-redo-pending";
-      if (
-        !confirm(
-          "Enqueue EFI redo workflow for " +
-            scope +
-            "?\n\n" +
-            "This workflow recreates efidisk0 and updates tags when done."
-        )
-      ) {
-        return;
-      }
-      const body = names.length ? { vm_names: names } : {};
-      try {
-        const res = await api("/jobs/efi-redo-pending", {
-          method: "POST",
-          body: JSON.stringify(body),
-        });
-        const cnt = Number(res.enqueued || 0);
-        if (cnt > 0) {
-          banner(
-            gb,
-            "ok",
-            "Enqueued " +
-              cnt +
-              " EFI redo job(s). Open the Migrations tab to monitor state/logs."
-          );
-        } else {
-          banner(
-            gb,
-            "info",
-            "No EFI redo jobs enqueued. No VMs matched the required tags."
-          );
-        }
-      } catch (e) {
-        banner(gb, "err", e.message || String(e));
-      }
-    }
-
     function migrationPriorCell(vm) {
       if (!vm) return { html: "—", title: "" };
       if (vm.migration_active_state) {
@@ -3025,7 +2974,6 @@
       });
     };
     document.getElementById("btn-open-migrate-modal").onclick = () => openMigrateModal();
-    document.getElementById("btn-enqueue-efi-redo").onclick = () => enqueueEfiRedoTagged();
     document.querySelectorAll('input[name="mig-firmware-mode"]').forEach((el) => {
       el.addEventListener("change", () => syncMigrateFirmwareModeUi());
     });

@@ -33,7 +33,7 @@ SETTINGS_EDIT = "settings.edit"
 PERMISSION_DESCRIPTIONS: dict[str, str] = {
     VIEW: "Read guests, storages, defaults, jobs and logs; confirm the saved connections",
     AUDIT_VIEW: "Read the audit log",
-    MIGRATE_RUN: "Start migrations and EFI redo jobs; stop jobs",
+    MIGRATE_RUN: "Start migrations; stop jobs",
     SETTINGS_VIEW: "See Settings with secrets masked",
     SETTINGS_EDIT: "Change vCenter and Proxmox credentials; run connection tests with new values",
 }
