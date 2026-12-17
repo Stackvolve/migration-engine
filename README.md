@@ -101,7 +101,7 @@ Each worker claims the jobs it runs and renews the claims while it is alive. If 
 | PREPARE_BOOT, DRIVER_CHECK, EFI_REDO | queued again; continues from that step | FAILED |
 | IMPORTING (VM shell created or disk import running) | FAILED, with the VMID and node to check | FAILED |
 
-A job marked FAILED this way says which VMID to check in Proxmox before you run it again. PENDING jobs that are missing from the Redis queue (for example after Redis lost its data) are queued again in both modes.
+A job marked FAILED this way says which VMID to check in Proxmox before you run it again. For an interrupted import, the engine first stops the Proxmox import task it started for that VMID, and keeps the ESXi import permit until that task has ended, so the next job's import does not run beside it. Stopping a job during the import does the same. PENDING jobs that are missing from the Redis queue (for example after Redis lost its data) are queued again in both modes.
 
 ## Prerequisites
 

@@ -149,6 +149,9 @@ class WorkerConfig(BaseModel):
     guest_agent_ipv4_grace_sec: int = Field(default=120, ge=0, le=86400)
     # true: no IPv4 before guest_agent_ip_timeout_sec fails the job (the 2.x rule).
     require_guest_ipv4: bool = False
+    # Stopped or interrupted import: wait this long for the Proxmox import task to end
+    # before freeing the ESXi import permit anyway (app.worker.stop_vm_import_tasks).
+    import_task_stop_wait_sec: int = Field(default=600, ge=0, le=86400)
 
 
 class MigrationEngineConfig(BaseModel):

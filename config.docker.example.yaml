@@ -107,6 +107,9 @@ worker:
   # require_guest_ipv4: false
   shutdown_timeout_sec: 300
   task_poll_interval_sec: 2
+  # Stopped or interrupted import: how long to wait for the Proxmox import task to end
+  # before the ESXi import permit is freed anyway.
+  # import_task_stop_wait_sec: 600
   vm_shutdown_max_attempts: 24
   vm_shutdown_retry_delay_sec: 5
   shutdown_api_timeout_sec: 120
