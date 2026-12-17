@@ -1,6 +1,6 @@
 # Upgrading migration-engine
 
-## 2.x to the next release: jobs move to a SQL database
+## 2.x to 3.0.0: jobs move to a SQL database
 
 Migration jobs, their logs and the ESXi import permits move out of Redis into a SQL database. SQLite is the default and needs no setup; Postgres is optional (see [DOCKER.md](../DOCKER.md#job-store-sqlite-or-postgres)). Redis keeps only the job queue, and Compose now gives it a volume so the queue survives a restart.
 
