@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from typing import Any
-
 from app import worker
+
+
 def test_resolve_job_firmware_defaults_uefi_windows_vtpm() -> None:
     fw, prof, vtpm = worker._resolve_job_firmware_profile({}, {"proxmox": {}})
     assert fw == "uefi"
@@ -39,12 +39,6 @@ def test_resolve_job_firmware_explicit_vtpm_opt_in_linux() -> None:
     assert fw == "uefi"
     assert prof == "linux"
     assert vtpm is True
-
-
-def test_post_migration_tags_strip_efi_redo_for_seabios() -> None:
-    cfg: dict[str, Any] = {"proxmox": {}}
-    tags = worker._post_migration_tags(cfg, firmware="seabios")
-    assert "efi-redo-pending" not in [t.lower() for t in tags]
 
 
 def test_ostype_for_profile() -> None:

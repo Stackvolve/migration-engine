@@ -171,8 +171,10 @@ def test_resume_queues_safe_jobs_again_and_fails_interrupted_imports() -> None:
 
     done = worker.recover_interrupted_jobs(r, _cfg(), "w-new")
 
-    assert done == {"requeued": 2, "resumed": 4, "failed": 1}
-    assert sorted(r.lrange(QUEUE, 0, -1)) == ["boot", "driver", "efi", "legacy", "pending", "waiting"]
+    # EFI_REDO (workflow removed in 3.0.0) is no longer resumed.
+    assert done == {"requeued": 2, "resumed": 3, "failed": 2}
+    assert sorted(r.lrange(QUEUE, 0, -1)) == ["boot", "driver", "legacy", "pending", "waiting"]
+    assert jobstore.get_field(CFG, "efi", "state") == "FAILED"
     failed = jobstore.get(CFG, "importing")
     assert failed["state"] == "FAILED" and "check VMID 3501 on node pve1" in failed["error"]
     assert failed["last_failed_stage"] == "IMPORTING"
@@ -509,3 +511,91 @@ def test_stop_during_import_ends_the_proxmox_task_before_the_permit(monkeypatch:
     assert jobstore.permits_held(CFG, "sh12") == []
     got = jobstore.get(CFG, "stopme")
     assert got["state"] == "CANCELLED" and got["import_permit_state"] == "RELEASED"
+
+
+# --- end-state VM tags ----------------------------------------------------------
+
+
+def _record_tags(monkeypatch: pytest.MonkeyPatch, events: list[str]) -> None:
+    monkeypatch.setattr(
+        worker,
+        "apply_status_tags",
+        lambda px, cfg, node, vmid, status, **k: events.append(f"tag {vmid} {status}"),
+    )
+
+
+def test_stopped_import_tags_the_vm_cancelled_after_the_task_ends(monkeypatch: pytest.MonkeyPatch) -> None:
+    r = fakeredis.FakeStrictRedis(decode_responses=True)
+    _job("stopme", "PENDING", vmdk_path_on_node="sh12:dc/ds/vm/vm.vmdk", proxmox_storage="local-lvm",
+         proxmox_vmid="9020", proxmox_node="pve")
+    events: list[str] = []
+    monkeypatch.setattr(worker, "load_config", lambda: PVE_CFG)
+    monkeypatch.setattr(worker, "connect_proxmox", lambda c: object())
+    monkeypatch.setattr(worker, "validate_job_vmid_and_storage", lambda *a: None)
+    monkeypatch.setattr(worker, "_resolve_job_firmware_profile", lambda d, c: ("seabios", "linux", False))
+    monkeypatch.setattr(worker, "resolve_esxi_import_permit_bucket", lambda c, p: "sh12")
+
+    def import_then_stop(*a: Any, **k: Any) -> None:
+        jobstore.update_fields(CFG, "stopme", {"vm_created": "1", "cancel_requested": "1"})
+        worker.check_job_cancelled(r, CFG, "stopme", "IMPORTING")
+
+    monkeypatch.setattr(worker, "stage_import_vmdk_scsi0", import_then_stop)
+    monkeypatch.setattr(worker, "stop_vm_import_tasks", lambda *a, **k: events.append("stop task"))
+    _record_tags(monkeypatch, events)
+
+    worker.process_job(r, "stopme")
+
+    assert events == ["stop task", "tag 9020 cancelled"]
+
+
+def test_failure_before_the_vm_exists_tags_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    r = fakeredis.FakeStrictRedis(decode_responses=True)
+    _job("early", "PENDING", vmdk_path_on_node="sh12:dc/ds/vm/vm.vmdk", proxmox_storage="local-lvm",
+         proxmox_vmid="9021", proxmox_node="pve")
+    events: list[str] = []
+    monkeypatch.setattr(worker, "load_config", lambda: PVE_CFG)
+    monkeypatch.setattr(worker, "connect_proxmox", lambda c: object())
+    monkeypatch.setattr(worker, "validate_job_vmid_and_storage", lambda *a: None)
+    monkeypatch.setattr(worker, "_resolve_job_firmware_profile", lambda d, c: ("seabios", "linux", False))
+    monkeypatch.setattr(worker, "resolve_esxi_import_permit_bucket", lambda c, p: "sh12")
+
+    def vmid_taken(*a: Any, **k: Any) -> None:
+        worker.fail_job(r, CFG, "early", "IMPORTING", RuntimeError("VM 9021 already exists"))
+        raise worker.MigrationAborted
+
+    monkeypatch.setattr(worker, "stage_import_vmdk_scsi0", vmid_taken)
+    monkeypatch.setattr(worker, "stop_vm_import_tasks", lambda *a, **k: None)
+    _record_tags(monkeypatch, events)
+
+    worker.process_job(r, "early")
+
+    assert jobstore.get_field(CFG, "early", "state") == "FAILED"
+    assert events == []  # someone else's VM 9021 is not tagged
+
+
+def test_interrupted_import_tags_the_vm_failed(monkeypatch: pytest.MonkeyPatch) -> None:
+    r = fakeredis.FakeStrictRedis(decode_responses=True)
+    _job("imp", "IMPORTING", import_permit_state="ACQUIRED", proxmox_vmid="9022", proxmox_node="pve", vm_created="1")
+    _lapsed("imp")
+    events: list[str] = []
+    monkeypatch.setattr(worker, "connect_proxmox", lambda cfg: object())
+    monkeypatch.setattr(worker, "stop_vm_import_tasks", lambda *a, **k: events.append("stop task"))
+    _record_tags(monkeypatch, events)
+
+    assert worker.recover_interrupted_jobs(r, {**PVE_CFG}, "w-new")["failed"] == 1
+
+    assert events == ["stop task", "tag 9022 failed"]
+
+
+def test_queued_efi_redo_job_fails_without_touching_the_vm(monkeypatch: pytest.MonkeyPatch) -> None:
+    r = fakeredis.FakeStrictRedis(decode_responses=True)
+    _job("efi", "PENDING", job_kind="efi_redo", proxmox_vmid="9023", proxmox_node="pve",
+         vmdk_path_on_node="efi-redo:tagged", proxmox_storage="local-lvm")
+    monkeypatch.setattr(worker, "load_config", lambda: PVE_CFG)
+    monkeypatch.setattr(worker, "connect_proxmox", lambda c: object())  # any call on it would fail
+    monkeypatch.setattr(worker, "validate_job_vmid_and_storage", lambda *a: None)
+
+    worker.process_job(r, "efi")
+
+    got = jobstore.get(CFG, "efi")
+    assert got["state"] == "FAILED" and "EFI redo workflow was removed" in got["error"]

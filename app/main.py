@@ -497,19 +497,6 @@ class MigrateSelectedRequest(BaseModel):
     )
 
 
-class EfiRedoEnqueueRequest(BaseModel):
-    """
-    Enqueue EFI-redo workflow for migrated VMs that still carry the pending tag.
-    If vm_names is omitted, all matching tagged QEMU VMs in the cluster are targeted.
-    """
-
-    vm_names: list[str] | None = Field(default=None, description="Optional subset by VM name")
-    proxmox_storage: str | None = Field(
-        default=None,
-        description="Storage for newly recreated efidisk0; default from proxmox.storage",
-    )
-
-
 class JobRecord(BaseModel):
     job_id: str
     state: str
@@ -714,48 +701,6 @@ def _normalize_pve_tags(raw: Any) -> list[str]:
             continue
         seen.add(k)
         out.append(s)
-    return out
-
-
-def _cluster_tagged_qemu_rows(
-    proxmox: Any, *, required_tags_lower: set[str]
-) -> list[dict[str, Any]]:
-    raw: Any = proxmox.cluster.resources.get(type="vm")
-    rows: list[Any]
-    if isinstance(raw, list):
-        rows = raw
-    elif isinstance(raw, dict) and isinstance(raw.get("data"), list):
-        rows = raw["data"]
-    else:
-        rows = []
-    out: list[dict[str, Any]] = []
-    for row in rows:
-        if not isinstance(row, dict):
-            continue
-        typ = str(row.get("type") or "").strip().lower()
-        if typ and typ != "qemu":
-            continue
-        vmid_raw = row.get("vmid")
-        node = str(row.get("node") or "").strip()
-        name = str(row.get("name") or "").strip()
-        if vmid_raw is None or not node:
-            continue
-        try:
-            vmid = int(vmid_raw)
-        except (TypeError, ValueError):
-            continue
-        tags = _normalize_pve_tags(row.get("tags"))
-        lower = {t.lower() for t in tags}
-        if required_tags_lower and not required_tags_lower.issubset(lower):
-            continue
-        out.append(
-            {
-                "vmid": vmid,
-                "node": node,
-                "name": name or f"vm-{vmid}",
-                "tags": tags,
-            }
-        )
     return out
 
 
@@ -1446,95 +1391,6 @@ def _migrate_selected(body: MigrateSelectedRequest) -> dict[str, Any]:
     }
 
 
-def _enqueue_efi_redo_pending(body: EfiRedoEnqueueRequest) -> dict[str, Any]:
-    cfg = load_config()
-    r = redis_client()
-    px = cfg.get("proxmox") or {}
-    pending_tag = str(px.get("efi_redo_pending_tag") or "efi-redo-pending").strip().lower()
-    migrated_tag = str(px.get("efi_redo_migrated_tag") or "migrated").strip().lower()
-    required = {t for t in (pending_tag, migrated_tag) if t}
-    if pending_tag == "":
-        raise HTTPException(status_code=400, detail="proxmox.efi_redo_pending_tag cannot be empty")
-
-    proxmox = connect_proxmox(cfg)
-    try:
-        tagged = _cluster_tagged_qemu_rows(proxmox, required_tags_lower=required)
-    except Exception as exc:
-        raise HTTPException(
-            status_code=503,
-            detail=f"Cannot list tagged QEMU guests in Proxmox cluster: {exc}",
-        ) from exc
-
-    selected: list[dict[str, Any]] = tagged
-    if body.vm_names:
-        wanted = {x.strip().lower() for x in body.vm_names if x and x.strip()}
-        if not wanted:
-            raise HTTPException(status_code=400, detail="vm_names provided but empty after normalization")
-        selected = [x for x in tagged if x["name"].lower() in wanted]
-        misses = sorted(wanted.difference({x["name"].lower() for x in selected}))
-        if misses:
-            raise HTTPException(
-                status_code=400,
-                detail=(
-                    "Some vm_names are missing required tags "
-                    f"({migrated_tag} + {pending_tag}) or do not exist: {misses}"
-                ),
-            )
-    if not selected:
-        return {"enqueued": 0, "job_ids": [], "matched": 0, "required_tags": sorted(required)}
-
-    vm_names = [x["name"] for x in selected]
-    active_by_lower = _assert_no_active_migration_for_vm_names(vm_names, r, cfg)
-    store = (body.proxmox_storage or px.get("storage") or "").strip() or "local-lvm"
-    try:
-        for row in selected:
-            validate_job_vmid_and_storage(cfg, int(row["vmid"]), store)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    job_ids: list[str] = []
-    for row in selected:
-        job_id = str(uuid.uuid4())
-        now = utc_now_iso()
-        mapping: dict[str, str] = {
-            "job_id": job_id,
-            "job_kind": "efi_redo",
-            "state": MigrationState.PENDING.value,
-            "vm_name": row["name"],
-            "proxmox_vmid": str(int(row["vmid"])),
-            "proxmox_node": row["node"],
-            "vmdk_path_on_node": "efi-redo:tagged",
-            "proxmox_storage": store,
-            "guest_ip": "",
-            "error": "",
-            "last_failed_stage": "",
-            "created_at": now,
-            "updated_at": now,
-            "preimported_disk_mode": "0",
-            "take_snapshot": "0",
-            "firmware": "uefi",
-            "guest_profile": "windows",
-            "enable_vtpm": "0",
-        }
-        jobstore.update_fields(cfg, job_id, mapping)
-        r.rpush(cfg["redis"]["queue_key"], job_id)
-        active_by_lower[row["name"].lower()] = {
-            "job_id": job_id,
-            "vm_name": row["name"],
-            "state": MigrationState.PENDING.value,
-            "created_at": now,
-            "updated_at": now,
-        }
-        job_ids.append(job_id)
-
-    return {
-        "enqueued": len(job_ids),
-        "job_ids": job_ids,
-        "matched": len(selected),
-        "required_tags": sorted(required),
-    }
-
-
 def _enqueue_from_vcenter(body: VCenterEnqueueRequest) -> dict[str, Any]:
     cfg = load_config()
     if not ui_module.vmware_credentials_configured(cfg):
@@ -1713,11 +1569,11 @@ def _job_parallelism_api_fields(
         return {
             "vmware_api_host": None,
             "import_serialization_bucket": None,
-            "import_parallelism_summary": "EFI redo workflow",
-            "import_parallelism_detail": "Post-migration EFI redo workflow for tagged VMs.",
+            "import_parallelism_summary": "EFI redo workflow (removed in 3.0.0)",
+            "import_parallelism_detail": "Legacy job kind; marked FAILED without running.",
             "import_permit_state": None,
             "import_permit_bucket": None,
-            "import_activity_status": "EFI redo queued/running",
+            "import_activity_status": "not run",
         }
     vmdk = (data.get("vmdk_path_on_node") or "").strip()
     pre = rec.preimported_disk_mode is True
@@ -2000,13 +1856,6 @@ def create_job(request: Request, body: CreateJobRequest) -> JobRecord:
 def migrate_selected(request: Request, body: MigrateSelectedRequest) -> dict[str, Any]:
     result = _migrate_selected(body)
     audit.record(request, "jobs.migrate_selected", {"vm_names": list(body.vm_names), "job_ids": list(result.get("job_ids") or [])})
-    return result
-
-
-@api.post("/jobs/efi-redo-pending", dependencies=[Depends(requires(MIGRATE_RUN))])
-def enqueue_efi_redo_pending(request: Request, body: EfiRedoEnqueueRequest) -> dict[str, Any]:
-    result = _enqueue_efi_redo_pending(body)
-    audit.record(request, "jobs.efi_redo", {"vm_names": list(body.vm_names or []), "job_ids": list(result.get("job_ids") or [])})
     return result
 
 

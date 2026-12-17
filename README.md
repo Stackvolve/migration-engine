@@ -11,7 +11,7 @@ Supports **Windows 11**, **Windows Server**, and **Linux** guests equally. Match
 - **Real ESXi → Proxmox import** via PVE `import-from` / linked ESXi storage (`auto-esxi` or path templates). Simulated template-clone import was removed.
 - **Firmware & guest profile from import-metadata** — the Migrate dialog can use Proxmox VMX `import-metadata` (BIOS type, guest hints, memory/cores) per VM, or **override** firmware/profile/vTPM in a per-VM matrix.
 - **Per-VM resources** — RAM (MiB), vCPUs, and optional VLAN are set in the migrate matrix (defaults fall back to import-metadata, then `config.yaml`). Shared batch-only RAM/CPU/VLAN fields were removed from the UI.
-- **vTPM policy** — attached by default for UEFI + Windows; SeaBIOS and Linux skip vTPM unless you opt in. SeaBIOS guests do not get `efi-redo-pending` post-migrate tags.
+- **vTPM policy** — attached by default for UEFI + Windows; SeaBIOS and Linux skip vTPM unless you opt in.
 - **Snapshot safety** — refuses import when the source folder still has VMware snapshot deltas (stale base VMDK).
 - **Operator feedback** — Migrate opens with an immediate busy state and loading banner while defaults/metadata load; enqueue shows progress while jobs are submitted.
 - **No WinRM / Horizon** — guest automation hooks and `pywinrm` were removed; the pipeline ends after guest-agent checks (post-migrate tags applied).
@@ -66,7 +66,7 @@ ui:
 | Role | Can |
 | --- | --- |
 | `admin` | everything, including Settings: vCenter and Proxmox credentials, connection tests with new values |
-| `operator` | everything except changing Settings: start migrations and EFI redo jobs, stop jobs |
+| `operator` | everything except changing Settings: start migrations, stop jobs |
 | `viewer` | read guests, jobs, logs and the audit log; see Settings with secrets masked |
 
 The dashboard password signs in as `admin`. Each route needs one permission (`view`, `audit.view`, `migrate.run`, `settings.view`, `settings.edit`); a caller without it gets **403**, and the dashboard hides the controls it can't use. Token names must be unique and tokens at least 24 characters, or the config is refused at startup.
@@ -98,7 +98,7 @@ Each worker claims the jobs it runs and renews the claims while it is alive. If 
 | State when interrupted | `resume` (default) | `fail` |
 |---|---|---|
 | PENDING, or IMPORTING still waiting for a permit | queued again | FAILED |
-| PREPARE_BOOT, DRIVER_CHECK, EFI_REDO | queued again; continues from that step | FAILED |
+| PREPARE_BOOT, DRIVER_CHECK | queued again; continues from that step | FAILED |
 | IMPORTING (VM shell created or disk import running) | FAILED, with the VMID and node to check | FAILED |
 
 A job marked FAILED this way says which VMID to check in Proxmox before you run it again. For an interrupted import, the engine first stops the Proxmox import task it started for that VMID, and keeps the ESXi import permit until that task has ended, so the next job's import does not run beside it. Stopping a job during the import does the same. PENDING jobs that are missing from the Redis queue (for example after Redis lost its data) are queued again in both modes.
@@ -112,6 +112,10 @@ This automation assumes Windows guests are prepared before migration:
 3. Any VDI / agent lifecycle (uninstall/reinstall/configure) is handled outside this tool by your endpoint management workflow.
 4. **VMware snapshots are consolidated/removed on the source VM before migration** so the import captures the current disk state (see note below).
 5. **qemu-guest-agent is installed in the guest** (Windows: from the VirtIO ISO; Linux: the `qemu-guest-agent` package). DRIVER_CHECK passes once the agent answers after first boot; the job fails if it does not answer within `worker.guest_agent_ip_timeout_sec`.
+
+### VM tags
+
+Each VM the engine creates is tagged `migration-engine` in Proxmox. When the job ends, it gets one status tag: `migration-engine-completed`, `migration-engine-failed` or `migration-engine-cancelled` (a later run replaces it; other tags are kept). A failed or stopped import leaves a VM tagged `migration-engine-failed` or `migration-engine-cancelled`, which makes leftovers easy to find. A VMID the job did not create (for example one that already existed) is never tagged. Set `proxmox.status_tags: false` to turn tagging off, and `proxmox.post_migrate_tags` (for example `"wave-1"`) for extra tags on completed migrations.
 
 ### Guest IP after migration
 

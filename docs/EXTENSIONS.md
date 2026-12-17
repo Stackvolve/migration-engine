@@ -101,7 +101,7 @@ Core permissions:
 |---|---|
 | `view` | Read guests, storages, defaults, jobs and logs; confirm the saved connections; `/docs`; detailed `/health` |
 | `audit.view` | Read the audit log |
-| `migrate.run` | Start migrations and EFI redo jobs; stop jobs |
+| `migrate.run` | Start migrations; stop jobs |
 | `settings.view` | See Settings with secrets masked |
 | `settings.edit` | Change vCenter and Proxmox credentials; run connection tests with new values |
 

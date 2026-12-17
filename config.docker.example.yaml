@@ -57,13 +57,11 @@ proxmox:
   efi_tpm_disk_format: raw
   efidisk0: ""
   import_disk_format: raw
-  # Tags applied to completed migrated VMs for operator follow-up tracking.
-  # Unset => defaults to "migrated;efi-redo-pending". Set to empty to disable.
-  # post_migrate_tags: "migrated;efi-redo-pending"
-  # EFI redo workflow tags (used by POST /jobs/efi-redo-pending).
-  # efi_redo_pending_tag: "efi-redo-pending"
-  # efi_redo_migrated_tag: "migrated"
-  # efi_redo_done_tag: "efi-redo-done"
+  # VMs this engine creates are tagged "migration-engine", and when the job ends
+  # "migration-engine-completed", "-failed" or "-cancelled". false = no tags.
+  # status_tags: true
+  # Extra tags added when a migration completes, e.g. "wave-1". Default: none.
+  # post_migrate_tags: ""
   # Production-style safety (see main config.yaml). For local Docker lab, leave commented or
   # match the VMIDs you enqueue. Ceph: use Proxmox storage id here, not only the Ceph pool name.
   # safety:
