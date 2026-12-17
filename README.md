@@ -111,6 +111,11 @@ This automation assumes Windows guests are prepared before migration:
 2. VMware Tools are removed before migration (or handled by your existing pre-cutover process).
 3. Any VDI / agent lifecycle (uninstall/reinstall/configure) is handled outside this tool by your endpoint management workflow.
 4. **VMware snapshots are consolidated/removed on the source VM before migration** so the import captures the current disk state (see note below).
+5. **qemu-guest-agent is installed in the guest** (Windows: from the VirtIO ISO; Linux: the `qemu-guest-agent` package). DRIVER_CHECK passes once the agent answers after first boot; the job fails if it does not answer within `worker.guest_agent_ip_timeout_sec`.
+
+### Guest IP after migration
+
+The migrated VM gets a virtio NIC with a new MAC address, and Linux renames the interface (for example `ens192` becomes `enp6s18`). A guest whose network config names the old interface, or a DHCP reservation for the old MAC, comes up without an address. The job then waits `worker.guest_agent_ipv4_grace_sec` (default 120) for an IPv4, logs a warning naming the interfaces without one, and completes without a guest IP. To prepare Linux guests, configure the network by match rather than by name (for example systemd-networkd `[Match] Name=en*`). Set `worker.require_guest_ipv4: true` to fail the job instead.
 
 Reference guide used by the team for this prep workflow:
 
