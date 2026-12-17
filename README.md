@@ -1,4 +1,4 @@
-# Migration Engine
+# Stackvolve Migration Engine — VMware ESXi to Proxmox VE migration
 
 VMware → Proxmox migration orchestrator: FastAPI dashboard and API plus a Redis-backed **worker** that runs the migration pipeline — disk import directly to the SCSI boot disk, then first-boot guest-agent checks.
 

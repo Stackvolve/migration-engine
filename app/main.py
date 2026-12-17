@@ -583,7 +583,7 @@ async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
 # The OpenAPI schema lists every route; serve it (and the docs pages) only to
 # signed-in users. See the /openapi.json and /docs routes below.
 app = FastAPI(
-    title="VMware → Proxmox migration orchestrator",
+    title="Stackvolve Migration Engine",
     version=release_version(),
     docs_url=None,
     redoc_url=None,

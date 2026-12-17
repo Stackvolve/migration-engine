@@ -3,17 +3,21 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Migration orchestrator</title>
+  <title>Stackvolve Migration Engine</title>
   <style>
     :root {
-      --bg: #0f1419;
-      --panel: #1a2332;
-      --border: #2d3a4d;
-      --text: #e7edf5;
-      --muted: #8b9cb3;
-      --accent: #3d8bfd;
-      --danger: #f47174;
-      --ok: #3ecf8e;
+      /* Stackvolve palette, shared with GuestOS. */
+      --bg: #f4f6f8;
+      --panel: #ffffff;
+      --border: #dde3ea;
+      --text: #1a2332;
+      --muted: #6b7c93;
+      --accent: #0d6efd;
+      --danger: #dc3545;
+      --ok: #198754;
+      --warn: #b8860b;
+      --field: #ffffff;
+      --soft: #eef2f6;
     }
     * { box-sizing: border-box; }
     .hidden { display: none !important; }
@@ -26,7 +30,8 @@
       line-height: 1.5;
     }
     header {
-      padding: 1rem 1.5rem;
+      padding: 0.75rem 1.5rem;
+      background: var(--panel);
       border-bottom: 1px solid var(--border);
       display: flex;
       align-items: center;
@@ -47,6 +52,7 @@
       border-radius: 10px;
       padding: 1.25rem;
       margin-bottom: 1.25rem;
+      box-shadow: 0 1px 2px rgba(26, 35, 50, 0.04);
     }
     .card h2 { margin: 0 0 1rem; font-size: 1rem; font-weight: 600; }
     .subhead {
@@ -57,13 +63,13 @@
       border-top: 1px solid var(--border);
       padding-top: 0.75rem;
     }
-    label { display: block; font-size: 0.8rem; color: var(--muted); margin-bottom: 0.25rem; }
+    label { display: block; font-size: 0.85rem; font-weight: 500; color: var(--text); margin-bottom: 0.25rem; }
     input, select {
       width: 100%;
       padding: 0.5rem 0.65rem;
       border-radius: 6px;
       border: 1px solid var(--border);
-      background: var(--bg);
+      background: var(--field);
       color: var(--text);
       margin-bottom: 0.75rem;
     }
@@ -84,8 +90,10 @@
       font-size: 0.875rem;
     }
     button.primary { background: var(--accent); color: #fff; }
-    button.secondary { background: var(--border); color: var(--text); }
-    button.danger { background: #4a2c2c; color: #ffb4b4; }
+    button.secondary { background: var(--panel); color: var(--text); border: 1px solid var(--border); }
+    button.secondary:hover:not(:disabled) { background: var(--soft); }
+    button.primary:hover:not(:disabled) { background: #0b5ed7; }
+    button.danger { background: #f8d7da; color: #842029; border: 1px solid #f1aeb5; }
     .banner {
       padding: 0.65rem 1rem;
       border-radius: 8px;
@@ -94,15 +102,15 @@
       display: none;
     }
     .banner.show { display: block; }
-    .banner.ok { background: #1a3d2e; border: 1px solid #2d6a4a; color: #a8e6c1; }
-    .banner.err { background: #3d1f24; border: 1px solid #6a2d35; color: #ffc9c9; }
-    .banner.info { background: #1e2f4a; border: 1px solid #2d4a7a; color: #b8d4ff; }
+    .banner.ok { background: #d1e7dd; border: 1px solid #a3cfbb; color: #0a3622; }
+    .banner.err { background: #f8d7da; border: 1px solid #f1aeb5; color: #58151c; }
+    .banner.info { background: #cfe2ff; border: 1px solid #9ec5fe; color: #052c65; }
     #login-panel { max-width: 22rem; margin: 4rem auto; }
     #login-sso { color: var(--accent); font-size: 0.85rem; align-self: center; }
     #nav-extensions { display: contents; }
     /* Add-on links look like the header buttons. */
     a.ext-nav {
-      background: var(--border); color: var(--text); border-radius: 6px;
+      background: var(--panel); color: var(--text); border: 1px solid var(--border); border-radius: 6px;
       padding: 0.5rem 1rem; font-weight: 500; font-size: 0.875rem;
     }
     #nav-extensions.hidden { display: none; }
@@ -161,7 +169,7 @@
       margin: 0.5rem 0 0.75rem;
       padding: 0.55rem 0.7rem;
       border-radius: 6px;
-      background: rgba(61, 139, 253, 0.12);
+      background: rgba(13, 110, 253, 0.12);
       color: var(--text);
       font-size: 0.9rem;
     }
@@ -173,8 +181,8 @@
       flex: 0 0 auto;
       width: 0.85rem;
       height: 0.85rem;
-      border: 2px solid rgba(61, 139, 253, 0.35);
-      border-top-color: var(--accent, #3d8bfd);
+      border: 2px solid rgba(13, 110, 253, 0.35);
+      border-top-color: var(--accent);
       border-radius: 50%;
       animation: btn-spin 0.7s linear infinite;
     }
@@ -199,8 +207,8 @@
       margin: 0;
     }
     tr.vm-row { cursor: pointer; }
-    tr.vm-row:hover { background: rgba(61, 139, 253, 0.08); }
-    tr.vm-row.selected { background: rgba(61, 139, 253, 0.12); }
+    tr.vm-row:hover { background: rgba(13, 110, 253, 0.08); }
+    tr.vm-row.selected { background: rgba(13, 110, 253, 0.12); }
     .vm-migration-prior-cell {
       font-size: 0.9rem;
       white-space: nowrap;
@@ -261,7 +269,7 @@
       font-size: 0.75rem;
       padding: 0.15rem 0.45rem;
       border-radius: 4px;
-      background: var(--border);
+      background: var(--soft);
     }
     .log-pre {
       margin: 0;
@@ -284,11 +292,11 @@
       font-size: 0.75rem;
       color: var(--muted);
       border-bottom: 1px solid var(--border);
-      background: rgba(26, 35, 50, 0.92);
+      background: rgba(255, 255, 255, 0.96);
     }
-    .health-strip.all-ok { border-bottom-color: rgba(62, 207, 142, 0.35); }
-    .health-strip.has-warn { border-bottom-color: rgba(230, 180, 80, 0.45); }
-    .health-strip.has-err { border-bottom-color: rgba(244, 113, 116, 0.45); }
+    .health-strip.all-ok { border-bottom-color: rgba(25, 135, 84, 0.35); }
+    .health-strip.has-warn { border-bottom-color: rgba(184, 134, 11, 0.45); }
+    .health-strip.has-err { border-bottom-color: rgba(220, 53, 69, 0.45); }
     .health-item {
       display: inline-flex;
       align-items: center;
@@ -302,7 +310,7 @@
       background: var(--muted);
     }
     .health-dot.ok { background: var(--ok); }
-    .health-dot.warn { background: #e6b450; }
+    .health-dot.warn { background: var(--warn); }
     .health-dot.err { background: var(--danger); }
     .health-title { font-weight: 600; color: var(--text); margin-right: 0.25rem; }
     .job-tl-row {
@@ -320,22 +328,22 @@
       color: var(--muted);
     }
     .job-tl-step.done {
-      border-color: rgba(62, 207, 142, 0.45);
+      border-color: rgba(25, 135, 84, 0.45);
       color: var(--ok);
     }
     .job-tl-step.current {
-      border-color: rgba(61, 139, 253, 0.55);
+      border-color: rgba(13, 110, 253, 0.55);
       color: var(--text);
       font-weight: 600;
     }
     .job-tl-step.err {
-      border-color: rgba(244, 113, 116, 0.55);
+      border-color: rgba(220, 53, 69, 0.55);
       color: var(--danger);
       font-weight: 600;
     }
     .job-tl-step.cancelled {
-      border-color: rgba(230, 180, 80, 0.55);
-      color: #e6b450;
+      border-color: rgba(184, 134, 11, 0.55);
+      color: var(--warn);
     }
     .job-tl-step.pending {
       opacity: 0.45;
@@ -488,7 +496,7 @@
     <span class="health-item"><span class="health-dot" id="health-dot-summary"></span><span id="health-summary">Checking…</span></span>
   </div>
   <div id="login-screen">
-    <header><h1><a class="brand" href="/">Migration orchestrator</a></h1></header>
+    <header><h1><a class="brand" href="/">Stackvolve Migration Engine</a></h1></header>
     <main>
       <div class="card" id="login-panel">
         <h2>Sign in</h2>
@@ -519,7 +527,7 @@
 
   <div id="app-screen" class="hidden">
     <header>
-      <h1><a class="brand" href="#" id="brand-link">Migration orchestrator</a></h1>
+      <h1><a class="brand" href="#" id="brand-link">Stackvolve Migration Engine</a></h1>
       <nav class="actions">
         <span id="header-version-chip" class="hint" style="margin: 0 0.25rem 0 0">Version …</span>
         <button type="button" class="secondary nav" id="nav-home">Guests</button>
@@ -616,7 +624,7 @@
 
       <div id="help-modal" class="modal-backdrop" aria-hidden="true">
         <div class="modal wide" role="dialog" aria-labelledby="help-modal-title" aria-modal="true">
-          <h3 id="help-modal-title">Help — migration orchestrator</h3>
+          <h3 id="help-modal-title">Help — Stackvolve Migration Engine</h3>
           <p class="hint" id="help-version-line" style="margin-top: 0">Loading version…</p>
           <nav class="help-index-wrap" aria-label="Help topics">
             <div class="help-index-title">Index</div>
