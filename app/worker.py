@@ -619,6 +619,84 @@ def wait_if_async(
         )
 
 
+# Proxmox task types that copy a disk for a VM: create or config with import-from.
+_IMPORT_TASK_TYPES = frozenset({"qmcreate", "qmconfig"})
+
+
+def proxmox_identity(cfg: dict[str, Any]) -> str:
+    """The Proxmox user or token the engine signs in as (tasks it starts carry this name)."""
+    p = cfg.get("proxmox") or {}
+    token_id = str(p.get("api_token_id") or "").strip()
+    if token_id and str(p.get("api_token_secret") or "").strip():
+        return token_id
+    return str(p.get("user") or "").strip()
+
+
+def _own_import_tasks(proxmox: ProxmoxAPI, cfg: dict[str, Any], node: str, vmid: int) -> list[dict[str, Any]]:
+    """Running import tasks for ``vmid`` on ``node`` that the engine started."""
+    me = proxmox_identity(cfg)
+    rows = proxmox.nodes(node).tasks.get(source="active", vmid=int(vmid)) or []
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        if not isinstance(row, dict) or not row.get("upid"):
+            continue
+        try:
+            same_vm = int(row.get("id") or -1) == int(vmid)
+        except (TypeError, ValueError):
+            same_vm = False
+        if same_vm and str(row.get("type") or "") in _IMPORT_TASK_TYPES and (not me or row.get("user") == me):
+            out.append(row)
+    return out
+
+
+def stop_vm_import_tasks(
+    proxmox: ProxmoxAPI,
+    cfg: dict[str, Any],
+    node: str,
+    vmid: int,
+    *,
+    log: Callable[[str, str], None],
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+) -> bool:
+    """Stop the engine's running Proxmox import tasks for a VM and wait until they end.
+
+    A stopped or failed job, or a crashed worker, leaves Proxmox copying the
+    disk. Its ESXi import permit may only be freed once that copy has ended,
+    or the next job's import runs beside it on the same datastore. Returns
+    True when no such task is left; waits ``worker.import_task_stop_wait_sec``
+    (default 600).
+    """
+    wcfg = cfg.get("worker") or {}
+    wait_sec = float(wcfg.get("import_task_stop_wait_sec", 600))
+    poll = float(wcfg.get("task_poll_interval_sec", 2))
+    try:
+        tasks = _own_import_tasks(proxmox, cfg, node, vmid)
+    except Exception as exc:
+        log("WARNING", f"could not list Proxmox tasks for VM {vmid} on {node}: {exc}")
+        return False
+    if not tasks:
+        return True
+    for task in tasks:
+        try:
+            proxmox.nodes(node).tasks(task["upid"]).delete()
+            log("INFO", f"stopping the Proxmox {task.get('type')} task for VM {vmid} ({task['upid']})")
+        except Exception as exc:
+            log("WARNING", f"could not stop Proxmox task {task['upid']}: {exc}; waiting for it to end")
+    deadline = clock() + wait_sec
+    while True:
+        try:
+            if not _own_import_tasks(proxmox, cfg, node, vmid):
+                log("INFO", f"the Proxmox import task for VM {vmid} has ended")
+                return True
+        except Exception as exc:
+            log("WARNING", f"could not list Proxmox tasks for VM {vmid} on {node}: {exc}")
+        if clock() >= deadline:
+            log("WARNING", f"the Proxmox import task for VM {vmid} is still running after {int(wait_sec)} s")
+            return False
+        sleep(poll)
+
+
 def get_qemu_config(proxmox: ProxmoxAPI, node: str, vmid: int) -> dict[str, Any]:
     return dict(proxmox.nodes(node).qemu(vmid).config.get())
 
@@ -2319,6 +2397,7 @@ def process_job(
                         "this job is not serialized against others by ESXi storage bucket. "
                         "Different buckets still run in parallel when paths use distinct storage ids.",
                     )
+                import_done = False
                 try:
                     stage_import_vmdk_scsi0(
                         r,
@@ -2336,7 +2415,20 @@ def process_job(
                         guest_profile=guest_profile,
                         enable_vtpm=enable_vtpm,
                     )
+                    import_done = True
                 finally:
+                    if not import_done:
+                        # Stopped or failed: Proxmox may still be copying. End that
+                        # first, so freeing the permit really frees the datastore.
+                        stop_vm_import_tasks(
+                            proxmox,
+                            cfg,
+                            node,
+                            vmid,
+                            log=lambda level, msg: append_log(
+                                r, cfg, job_id, level, MigrationState.IMPORTING.value, msg
+                            ),
+                        )
                     if bucket and permit_held:
                         release_esxi_import_permit(cfg, bucket, job_id)
                         set_import_permit_status(
@@ -2500,10 +2592,35 @@ def _requeue(r: redis.Redis, queue_key: str, job_id: str) -> None:
         r.rpush(queue_key, job_id)
 
 
+def _end_interrupted_import(r: redis.Redis, cfg: dict[str, Any], job_id: str, data: dict[str, str]) -> None:
+    """A worker died during the disk import: stop its Proxmox task, then free its permit."""
+    stage = MigrationState.IMPORTING.value
+    node = str(data.get("proxmox_node") or "").strip()
+    try:
+        vmid = int(data.get("proxmox_vmid") or 0)
+    except (TypeError, ValueError):
+        vmid = 0
+
+    def log(level: str, msg: str) -> None:
+        append_log(r, cfg, job_id, level, stage, msg)
+
+    if node and vmid:
+        try:
+            stop_vm_import_tasks(connect_proxmox(cfg), cfg, node, vmid, log=log)
+        except Exception as exc:
+            log("WARNING", f"could not reach Proxmox to stop the import task for VM {vmid}: {exc}")
+    if jobstore.drop_job_permits(cfg, job_id):
+        log("INFO", "released ESXi import permit (slot available for another job on this bucket)")
+    if (data.get("import_permit_state") or "").strip().upper() == "ACQUIRED":
+        jobstore.update_fields(cfg, job_id, {"import_permit_state": "RELEASED"})
+
+
 def _fail_interrupted(r: redis.Redis, cfg: dict[str, Any], job_id: str, data: dict[str, str], why: str) -> None:
     stage = data.get("state") or "restart"
     vmid = data.get("proxmox_vmid") or "?"
     node = data.get("proxmox_node") or "?"
+    if stage == MigrationState.IMPORTING.value:
+        _end_interrupted_import(r, cfg, job_id, data)
     message = f"{why}; check VMID {vmid} on node {node} in Proxmox before running it again"
     append_log(r, cfg, job_id, "ERROR", stage, message)
     jobstore.update_fields(

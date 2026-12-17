@@ -314,3 +314,198 @@ def test_job_stored_as_sata_boot_runs_as_prepare_boot(monkeypatch: pytest.Monkey
 
     assert ran == ["prepare:PREPARE_BOOT", "driver_check", "finish"]
     assert jobstore.get_field(CFG, "old", "state") == "DRIVER_CHECK"
+
+
+# --- permits held until the Proxmox import task ends ---------------------------
+
+PVE_CFG: dict[str, Any] = {
+    **CFG,
+    "proxmox": {"api_token_id": "migration@pve!engine", "api_token_secret": "x" * 36},
+    "worker": {"import_task_stop_wait_sec": 30, "task_poll_interval_sec": 2},
+}
+
+
+class FakeTasks:
+    """Proxmox /nodes/{node}/tasks: a task list; DELETE ends a task after ``stop_after`` polls."""
+
+    def __init__(self, tasks: list[dict[str, Any]], *, stop_after: int | None = 1) -> None:
+        self.tasks = tasks
+        self.stop_after = stop_after
+        self.stopping: dict[str, int] = {}
+        self.deleted: list[str] = []
+        self._upid: str | None = None
+
+    def get(self, **_kw: Any) -> list[dict[str, Any]]:
+        for upid in list(self.stopping):
+            self.stopping[upid] -= 1
+            if self.stop_after is not None and self.stopping[upid] <= 0:
+                self.tasks = [t for t in self.tasks if t["upid"] != upid]
+                del self.stopping[upid]
+        return [dict(t) for t in self.tasks]
+
+    def delete(self) -> None:
+        assert self._upid
+        self.deleted.append(self._upid)
+        self.stopping[self._upid] = self.stop_after or 1
+
+
+class _TasksEndpoint:
+    def __init__(self, fake: FakeTasks) -> None:
+        self.fake = fake
+
+    def get(self, **kw: Any) -> list[dict[str, Any]]:
+        return self.fake.get(**kw)
+
+    def __call__(self, upid: str) -> FakeTasks:
+        self.fake._upid = upid
+        return self.fake
+
+
+class FakeProxmox:
+    def __init__(self, fake: FakeTasks) -> None:
+        self.fake = fake
+
+    def nodes(self, _node: str) -> Any:
+        fake = self.fake
+
+        class _Node:
+            tasks = _TasksEndpoint(fake)
+
+        return _Node()
+
+
+def _task(upid: str, vmid: int, typ: str = "qmconfig", user: str = "migration@pve!engine") -> dict[str, Any]:
+    return {"upid": upid, "id": str(vmid), "type": typ, "user": user}
+
+
+class _Clock:
+    def __init__(self) -> None:
+        self.t = 0.0
+
+    def __call__(self) -> float:
+        return self.t
+
+    def sleep(self, sec: float) -> None:
+        self.t += sec
+
+
+def test_expired_permit_of_an_importing_job_still_counts() -> None:
+    # The worker died mid-import: its Proxmox task may still be copying.
+    _job("a", "IMPORTING")
+    assert jobstore.take_permit(CFG, "sh12", "a", "dead", limit=1, lease_sec=-1)
+    assert not jobstore.take_permit(CFG, "sh12", "b", "w1", limit=1, lease_sec=60)
+    # Once the job is no longer importing (recovery failed it), the permit lapses as before.
+    jobstore.update_fields(CFG, "a", {"state": "FAILED"})
+    assert jobstore.take_permit(CFG, "sh12", "b", "w1", limit=1, lease_sec=60)
+
+
+def test_drop_job_permits_drops_every_bucket() -> None:
+    assert jobstore.take_permit(CFG, "sh12", "a", "w1", limit=2, lease_sec=60)
+    assert jobstore.take_permit(CFG, "sh13", "a", "w1", limit=2, lease_sec=60)
+    assert jobstore.drop_job_permits(CFG, "a") == 2
+    assert jobstore.permits_held(CFG, "sh12") == [] and jobstore.permits_held(CFG, "sh13") == []
+
+
+def test_stop_vm_import_tasks_stops_only_the_engines_import_for_that_vm() -> None:
+    fake = FakeTasks(
+        [
+            _task("UPID:import", 9006),
+            _task("UPID:console", 9006, typ="vncproxy"),
+            _task("UPID:someone-else", 9006, user="root@pam"),
+            _task("UPID:other-vm", 9007),
+        ]
+    )
+    clock, logs = _Clock(), []
+    ok = worker.stop_vm_import_tasks(
+        FakeProxmox(fake), PVE_CFG, "pve", 9006, log=lambda lv, m: logs.append(m), clock=clock, sleep=clock.sleep
+    )
+    assert ok is True
+    assert fake.deleted == ["UPID:import"]
+    assert any("stopping the Proxmox qmconfig task for VM 9006" in m for m in logs)
+    assert logs[-1] == "the Proxmox import task for VM 9006 has ended"
+
+
+def test_stop_vm_import_tasks_gives_up_after_the_wait() -> None:
+    fake = FakeTasks([_task("UPID:import", 9006)], stop_after=None)
+    clock, logs = _Clock(), []
+    ok = worker.stop_vm_import_tasks(
+        FakeProxmox(fake), PVE_CFG, "pve", 9006, log=lambda lv, m: logs.append(m), clock=clock, sleep=clock.sleep
+    )
+    assert ok is False
+    assert "still running after 30 s" in logs[-1]
+
+
+def test_stop_vm_import_tasks_with_nothing_running_does_nothing() -> None:
+    fake = FakeTasks([])
+    assert worker.stop_vm_import_tasks(FakeProxmox(fake), PVE_CFG, "pve", 9006, log=lambda *a: None) is True
+    assert fake.deleted == []
+
+
+def test_recovery_stops_the_import_task_before_freeing_the_permit(monkeypatch: pytest.MonkeyPatch) -> None:
+    r = fakeredis.FakeStrictRedis(decode_responses=True)
+    _job("imp", "IMPORTING", import_permit_state="ACQUIRED", proxmox_vmid="9006", proxmox_node="pve")
+    assert jobstore.take_permit(CFG, "sh12", "imp", "dead-worker", limit=1, lease_sec=-1)
+    _lapsed("imp")
+    order: list[str] = []
+    fake = FakeTasks([_task("UPID:import", 9006)])
+
+    def stop(*a: Any, **k: Any) -> bool:
+        order.append("stop:" + ",".join(jobstore.permits_held(CFG, "sh12") or ["(lapsed, still counted)"]))
+        return worker.__dict__["_real_stop"](*a, **k)
+
+    monkeypatch.setitem(worker.__dict__, "_real_stop", worker.stop_vm_import_tasks)
+    monkeypatch.setattr(worker, "stop_vm_import_tasks", stop)
+    monkeypatch.setattr(worker, "connect_proxmox", lambda cfg: FakeProxmox(fake))
+    monkeypatch.setattr(worker.time, "sleep", lambda s: None)
+
+    done = worker.recover_interrupted_jobs(r, {**PVE_CFG}, "w-new")
+
+    assert done["failed"] == 1
+    assert order == ["stop:(lapsed, still counted)"]
+    assert fake.deleted == ["UPID:import"]
+    got = jobstore.get(CFG, "imp")
+    assert got["state"] == "FAILED" and got["import_permit_state"] == "RELEASED"
+    assert jobstore.take_permit(CFG, "sh12", "next", "w1", limit=1, lease_sec=60)
+    msgs = _logs("imp")
+    assert msgs.index("the Proxmox import task for VM 9006 has ended") < msgs.index(
+        "released ESXi import permit (slot available for another job on this bucket)"
+    )
+
+
+def test_stop_during_import_ends_the_proxmox_task_before_the_permit(monkeypatch: pytest.MonkeyPatch) -> None:
+    r = fakeredis.FakeStrictRedis(decode_responses=True)
+    _job(
+        "stopme",
+        "PENDING",
+        vmdk_path_on_node="sh12:ha-datacenter/ds/vm/vm.vmdk",
+        proxmox_storage="local-lvm",
+    )
+    events: list[str] = []
+    cfg = {**PVE_CFG, "proxmox": {**PVE_CFG["proxmox"], "storage": "local-lvm"}}
+    monkeypatch.setattr(worker, "load_config", lambda: cfg)
+    monkeypatch.setattr(worker, "connect_proxmox", lambda c: object())
+    monkeypatch.setattr(worker, "validate_job_vmid_and_storage", lambda *a: None)
+    monkeypatch.setattr(worker, "_resolve_job_firmware_profile", lambda d, c: ("seabios", "linux", False))
+    monkeypatch.setattr(worker, "resolve_esxi_import_permit_bucket", lambda c, p: "sh12")
+
+    def import_then_stop(*a: Any, **k: Any) -> None:
+        events.append("import started")
+        jobstore.update_fields(CFG, "stopme", {"cancel_requested": "1"})
+        worker.check_job_cancelled(r, CFG, "stopme", "IMPORTING")
+
+    monkeypatch.setattr(worker, "stage_import_vmdk_scsi0", import_then_stop)
+    monkeypatch.setattr(
+        worker,
+        "stop_vm_import_tasks",
+        lambda *a, **k: events.append("stop task, permit held=" + str(jobstore.permits_held(CFG, "sh12") == ["stopme"])),
+    )
+
+    try:
+        worker.process_job(r, "stopme")
+    except worker.MigrationAborted:
+        pass
+
+    assert events == ["import started", "stop task, permit held=True"]
+    assert jobstore.permits_held(CFG, "sh12") == []
+    got = jobstore.get(CFG, "stopme")
+    assert got["state"] == "CANCELLED" and got["import_permit_state"] == "RELEASED"

@@ -260,15 +260,25 @@ def unclaimed_pending(cfg: dict[str, Any], *, older_than_sec: float) -> list[str
 def take_permit(cfg: dict[str, Any], bucket: str, job_id: str, worker_id: str, *, limit: int, lease_sec: float) -> bool:
     """Take an import permit in ``bucket`` for a job, if fewer than ``limit`` are held.
 
-    Lapsed permits do not count and are removed. A job that already holds a
-    permit in the bucket keeps it (the lease is renewed). Returns True when
-    the job holds a permit.
+    Lapsed permits are removed and do not count, except those of a job still
+    in IMPORTING: its worker went away, but the Proxmox import task it started
+    may still be copying from this ESXi storage. Restart recovery stops that
+    task and then drops the permit (``drop_job_permits``). A job that already
+    holds a permit in the bucket keeps it (the lease is renewed). Returns True
+    when the job holds a permit.
     """
     now = now_iso()
     until = _iso_in(lease_sec)
     with db.begin(cfg) as conn:
         _serialize(conn, 737003)
-        conn.execute(delete(import_permits).where(import_permits.c.bucket == bucket, import_permits.c.lease_until <= now))
+        importing = select(jobs.c.id).where(jobs.c.state == "IMPORTING")
+        conn.execute(
+            delete(import_permits).where(
+                import_permits.c.bucket == bucket,
+                import_permits.c.lease_until <= now,
+                import_permits.c.job_id.not_in(importing),
+            )
+        )
         mine = and_(import_permits.c.bucket == bucket, import_permits.c.job_id == str(job_id))
         if conn.execute(select(import_permits.c.job_id).where(mine)).first():
             conn.execute(update(import_permits).where(mine).values(worker_id=worker_id, lease_until=until))
@@ -283,6 +293,12 @@ def take_permit(cfg: dict[str, Any], bucket: str, job_id: str, worker_id: str, *
 def drop_permit(cfg: dict[str, Any], bucket: str, job_id: str) -> None:
     with db.begin(cfg) as conn:
         conn.execute(delete(import_permits).where(import_permits.c.bucket == bucket, import_permits.c.job_id == str(job_id)))
+
+
+def drop_job_permits(cfg: dict[str, Any], job_id: str) -> int:
+    """Drop every import permit a job holds, in any bucket. Returns how many."""
+    with db.begin(cfg) as conn:
+        return int(conn.execute(delete(import_permits).where(import_permits.c.job_id == str(job_id))).rowcount or 0)
 
 
 def permits_held(cfg: dict[str, Any], bucket: str) -> list[str]:

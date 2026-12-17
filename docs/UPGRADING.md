@@ -80,6 +80,12 @@ Nothing to do. An unreachable vCenter no longer freezes the dashboard:
 
 The stage between the disk import and the first boot is renamed. It never booted on SATA in the direct-SCSI flow: it takes the pre-boot snapshot, sets memory and cores, the `scsi0` flags, the virtio NIC and the boot order. A job stored as `SATA_BOOT` (for example interrupted during the upgrade) continues as `PREPARE_BOOT`. Scripts that match on the state name need the new one. The unused settings `worker.pre_scsi_swap_scratch_disk_size` and `worker.post_scsi_swap_guest_agent_timeout_sec` are gone from the example config; leaving them in your config does no harm.
 
+### Stopped or interrupted imports free the datastore only when Proxmox stops copying
+
+Stopping a job, a failed import, or a worker crash used to free the ESXi import permit while the Proxmox import task kept copying, so the next job's import ran beside it on the same datastore. Now the engine stops its own running import task for that VMID (only tasks started by its Proxmox user or token) and frees the permit once the task has ended. After a worker crash, the permit stays held until restart recovery has done this. `worker.import_task_stop_wait_sec` (default 600) bounds the wait.
+
+The Proxmox account needs no new rights: a user may stop its own tasks.
+
 ### Troubleshooting
 
 - **`import from Redis failed ... will be retried at the next start`**: the api or worker couldn't reach Redis. Fix `redis.url`, then restart the api, or run `docker compose exec api python -m app.db import-redis`.
