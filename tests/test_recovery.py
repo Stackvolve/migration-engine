@@ -161,21 +161,22 @@ def test_resume_queues_safe_jobs_again_and_fails_interrupted_imports() -> None:
     _job("pending", "PENDING")
     _job("waiting", "IMPORTING", import_permit_state="WAITING")
     _job("importing", "IMPORTING", import_permit_state="ACQUIRED")
-    _job("boot", "SATA_BOOT")
+    _job("boot", "PREPARE_BOOT")
+    _job("legacy", "SATA_BOOT")  # old name of PREPARE_BOOT, stored before 3.0
     _job("driver", "DRIVER_CHECK")
     _job("efi", "EFI_REDO")
-    for job_id in ("pending", "waiting", "importing", "boot", "driver", "efi"):
+    for job_id in ("pending", "waiting", "importing", "boot", "legacy", "driver", "efi"):
         _lapsed(job_id)
     r.rpush(QUEUE, "boot")  # already queued: not queued twice
 
     done = worker.recover_interrupted_jobs(r, _cfg(), "w-new")
 
-    assert done == {"requeued": 2, "resumed": 3, "failed": 1}
-    assert sorted(r.lrange(QUEUE, 0, -1)) == ["boot", "driver", "efi", "pending", "waiting"]
+    assert done == {"requeued": 2, "resumed": 4, "failed": 1}
+    assert sorted(r.lrange(QUEUE, 0, -1)) == ["boot", "driver", "efi", "legacy", "pending", "waiting"]
     failed = jobstore.get(CFG, "importing")
     assert failed["state"] == "FAILED" and "check VMID 3501 on node pve1" in failed["error"]
     assert failed["last_failed_stage"] == "IMPORTING"
-    assert jobstore.get_field(CFG, "boot", "state") == "SATA_BOOT"
+    assert jobstore.get_field(CFG, "boot", "state") == "PREPARE_BOOT"
     assert "continuing from that step" in _logs("boot")[-1]
     # Every claim is released, so the next worker to pop a job can claim it.
     assert jobstore.expired_claims(CFG) == []
@@ -290,3 +291,26 @@ def test_an_escaped_error_fails_the_job_and_releases_the_claim(monkeypatch: pyte
     assert jobstore.claim(CFG, "j1", "w2", lease_sec=60) == "gone"  # finished
     with db.engine(CFG).connect() as conn:
         assert conn.execute(select(jobs.c.worker_id).where(jobs.c.id == "j1")).scalar_one() is None
+
+
+def test_job_stored_as_sata_boot_runs_as_prepare_boot(monkeypatch: pytest.MonkeyPatch) -> None:
+    """SATA_BOOT is the old name of PREPARE_BOOT: such a job runs that stage, then DRIVER_CHECK."""
+    r = fakeredis.FakeStrictRedis(decode_responses=True)
+    _job("old", "SATA_BOOT", vmdk_path_on_node="esxi:dc/ds/vm/vm.vmdk", proxmox_storage="local-lvm")
+    ran: list[str] = []
+    monkeypatch.setattr(worker, "load_config", lambda: _cfg())
+    monkeypatch.setattr(worker, "connect_proxmox", lambda cfg: object())
+    monkeypatch.setattr(worker, "validate_job_vmid_and_storage", lambda *a: None)
+    monkeypatch.setattr(worker, "_resolve_job_firmware_profile", lambda data, cfg: ("seabios", "linux", False))
+
+    def prepare(*a: Any, **k: Any) -> None:
+        ran.append("prepare:" + jobstore.get_field(CFG, "old", "state"))
+
+    monkeypatch.setattr(worker, "stage_prepare_boot", prepare)
+    monkeypatch.setattr(worker, "stage_driver_check_agent_ip", lambda *a, **k: ran.append("driver_check"))
+    monkeypatch.setattr(worker, "_finish_migration_success", lambda *a, **k: ran.append("finish"))
+
+    worker.process_job(r, "old")
+
+    assert ran == ["prepare:PREPARE_BOOT", "driver_check", "finish"]
+    assert jobstore.get_field(CFG, "old", "state") == "DRIVER_CHECK"

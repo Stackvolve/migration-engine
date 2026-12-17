@@ -104,6 +104,4 @@ worker:
   vm_shutdown_max_attempts: 24
   vm_shutdown_retry_delay_sec: 5
   shutdown_api_timeout_sec: 120
-  pre_scsi_swap_scratch_disk_size: 2G
   post_first_boot_agent_grace_sec: 60
-  post_scsi_swap_guest_agent_timeout_sec: 1800

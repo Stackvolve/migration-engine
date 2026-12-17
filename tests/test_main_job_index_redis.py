@@ -107,7 +107,7 @@ def test_assert_no_active_migration_raises_409(r: fakeredis.FakeStrictRedis, cfg
         cfg,
         job_id="run1",
         vm_name="BusyVM",
-        state="SATA_BOOT",
+        state="PREPARE_BOOT",
         created_at="2026-01-01T00:00:00",
         updated_at="2026-01-01T12:00:00",
     )
@@ -115,7 +115,7 @@ def test_assert_no_active_migration_raises_409(r: fakeredis.FakeStrictRedis, cfg
         _assert_no_active_migration_for_vm_names(["BusyVM", "busyvm"], r, cfg)
     assert ei.value.status_code == 409
     assert "BusyVM" in ei.value.detail
-    assert "SATA_BOOT" in ei.value.detail
+    assert "PREPARE_BOOT" in ei.value.detail
 
 
 def test_merge_migration_history_sets_active_and_last_failed(r: fakeredis.FakeStrictRedis, cfg: dict[str, Any]) -> None:

@@ -1702,7 +1702,7 @@ def stage_preimported_disk_to_scsi0(
     )
 
 
-def stage_sata_boot_extras(
+def stage_prepare_boot(
     r: redis.Redis,
     cfg: dict[str, Any],
     proxmox: ProxmoxAPI,
@@ -1716,7 +1716,7 @@ def stage_sata_boot_extras(
     vlan_override: str | None,
     take_snapshot: bool,
 ) -> None:
-    cancel_sata = (r, cfg, job_id, MigrationState.SATA_BOOT.value)
+    cancel_prep = (r, cfg, job_id, MigrationState.PREPARE_BOOT.value)
     net0_spec = _build_proxmox_net0_spec(cfg, vlan_override=vlan_override)
 
     def snapshot_before_boot() -> None:
@@ -1726,7 +1726,7 @@ def stage_sata_boot_extras(
                 cfg,
                 job_id,
                 "INFO",
-                MigrationState.SATA_BOOT.value,
+                MigrationState.PREPARE_BOOT.value,
                 f"snapshot {PRE_BOOT_SNAPSHOT!r} already present; skipping create",
             )
             return
@@ -1735,14 +1735,14 @@ def stage_sata_boot_extras(
             description="Automatic snapshot before first boot checks.",
         )
         pve_check_api_response(resp, "snapshot pre first boot")
-        wait_if_async(proxmox, cfg, node, resp, cancel_poll=cancel_sata)
+        wait_if_async(proxmox, cfg, node, resp, cancel_poll=cancel_prep)
 
     if take_snapshot:
         hardware_change(
             r,
             cfg,
             job_id,
-            MigrationState.SATA_BOOT.value,
+            MigrationState.PREPARE_BOOT.value,
             "snapshot_pre_first_boot",
             snapshot_before_boot,
         )
@@ -1752,7 +1752,7 @@ def stage_sata_boot_extras(
             cfg,
             job_id,
             "INFO",
-            MigrationState.SATA_BOOT.value,
+            MigrationState.PREPARE_BOOT.value,
             "snapshot_pre_first_boot: skipped by job option",
         )
 
@@ -1764,14 +1764,14 @@ def stage_sata_boot_extras(
             vmid,
             memory_mb,
             cores,
-            cancel_poll=cancel_sata,
+            cancel_poll=cancel_prep,
         )
 
     hardware_change(
         r,
         cfg,
         job_id,
-        MigrationState.SATA_BOOT.value,
+        MigrationState.PREPARE_BOOT.value,
         "pre_first_boot_guest_resources",
         pre_first_boot_guest_resources,
     )
@@ -1795,18 +1795,18 @@ def stage_sata_boot_extras(
             cfg,
             job_id,
             "INFO",
-            MigrationState.SATA_BOOT.value,
+            MigrationState.PREPARE_BOOT.value,
             "scsi0 performance flags: ssd=1, iothread=1, discard=on, aio=native",
         )
         resp = proxmox.nodes(node).qemu(vmid).config.post(scsi0=tuned, boot="order=scsi0")
         pve_check_api_response(resp, "apply scsi0 performance flags")
-        wait_if_async(proxmox, cfg, node, resp, cancel_poll=cancel_sata)
+        wait_if_async(proxmox, cfg, node, resp, cancel_poll=cancel_prep)
 
     hardware_change(
         r,
         cfg,
         job_id,
-        MigrationState.SATA_BOOT.value,
+        MigrationState.PREPARE_BOOT.value,
         "enforce_scsi0_perf_flags",
         enforce_scsi0_performance_flags,
     )
@@ -1818,7 +1818,7 @@ def stage_sata_boot_extras(
             cfg,
             job_id,
             "INFO",
-            MigrationState.SATA_BOOT.value,
+            MigrationState.PREPARE_BOOT.value,
             f"cpu preset from job request: {preset_key}",
         )
 
@@ -1831,15 +1831,15 @@ def stage_sata_boot_extras(
                 node,
                 vmid,
                 preset_key,
-                MigrationState.SATA_BOOT.value,
-                cancel_poll=cancel_sata,
+                MigrationState.PREPARE_BOOT.value,
+                cancel_poll=cancel_prep,
             )
 
         hardware_change(
             r,
             cfg,
             job_id,
-            MigrationState.SATA_BOOT.value,
+            MigrationState.PREPARE_BOOT.value,
             "qemu_custom_cpu_args",
             qemu_custom_cpu_args,
         )
@@ -1849,7 +1849,7 @@ def stage_sata_boot_extras(
             cfg,
             job_id,
             "INFO",
-            MigrationState.SATA_BOOT.value,
+            MigrationState.PREPARE_BOOT.value,
             "no CPU preset selected: keeping imported/template CPU config as-is "
             "(no forced cpu= default)",
         )
@@ -1864,30 +1864,30 @@ def stage_sata_boot_extras(
                 cfg,
                 job_id,
                 "INFO",
-                MigrationState.SATA_BOOT.value,
+                MigrationState.PREPARE_BOOT.value,
                 f"removing {key} before applying standard net0",
             )
             resp_del = proxmox.nodes(node).qemu(vmid).config.post(delete=key)
-            wait_if_async(proxmox, cfg, node, resp_del, cancel_poll=cancel_sata)
+            wait_if_async(proxmox, cfg, node, resp_del, cancel_poll=cancel_prep)
         append_log(
             r,
             cfg,
             job_id,
             "INFO",
-            MigrationState.SATA_BOOT.value,
+            MigrationState.PREPARE_BOOT.value,
             f"net0: {net0_spec!r}",
         )
         resp = proxmox.nodes(node).qemu(vmid).config.post(
             net0=net0_spec,
             boot="order=scsi0",
         )
-        wait_if_async(proxmox, cfg, node, resp, cancel_poll=cancel_sata)
+        wait_if_async(proxmox, cfg, node, resp, cancel_poll=cancel_prep)
 
     hardware_change(
         r,
         cfg,
         job_id,
-        MigrationState.SATA_BOOT.value,
+        MigrationState.PREPARE_BOOT.value,
         "replace_net_virtio_set_boot_scsi0",
         apply_net_and_boot_order,
     )
@@ -2272,15 +2272,20 @@ def process_job(
                             MigrationState.IMPORTING.value,
                             "released ESXi import permit (slot available for another job on this bucket)",
                         )
-            set_state(r, cfg, job_id, MigrationState.SATA_BOOT)
+            set_state(r, cfg, job_id, MigrationState.PREPARE_BOOT)
 
         data = jobstore.get(cfg, job_id)
-        state = MigrationState(data.get("state", MigrationState.SATA_BOOT.value))
+        state = MigrationState(data.get("state", MigrationState.PREPARE_BOOT.value))
         if state in (MigrationState.CANCELLED, MigrationState.FAILED):
             return
 
         if state == MigrationState.SATA_BOOT:
-            stage_sata_boot_extras(
+            # Stored under the old name: same stage, new name from here on.
+            set_state(r, cfg, job_id, MigrationState.PREPARE_BOOT)
+            state = MigrationState.PREPARE_BOOT
+
+        if state == MigrationState.PREPARE_BOOT:
+            stage_prepare_boot(
                 r,
                 cfg,
                 proxmox,
@@ -2392,6 +2397,7 @@ def run_claimed_job(r: redis.Redis, cfg: dict[str, Any], job_id: str, worker_id:
 
 # Interrupted states a re-run picks up safely: each step checks the VM before it acts.
 _RESUMABLE_STATES = (
+    MigrationState.PREPARE_BOOT.value,
     MigrationState.SATA_BOOT.value,
     MigrationState.DRIVER_CHECK.value,
     MigrationState.SCSI_SWAP.value,
