@@ -111,4 +111,5 @@ worker:
   vm_shutdown_max_attempts: 24
   vm_shutdown_retry_delay_sec: 5
   shutdown_api_timeout_sec: 120
+  # Settle time after the guest agent first answers; the IPv4 wait counts toward it.
   post_first_boot_agent_grace_sec: 60

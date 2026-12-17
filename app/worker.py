@@ -1316,8 +1316,11 @@ def _wait_guest_agent(
     cancel_poll: tuple[redis.Redis, dict[str, Any], str, str] | None = None,
     clock: Any = time.monotonic,
     sleep: Any = time.sleep,
+    agent_up: list[float] | None = None,
 ) -> str | None:
     """Wait for qemu-guest-agent to answer; return the guest IPv4, or None.
+
+    ``agent_up``, if given, receives the ``clock()`` time the agent first answered.
 
     The agent answering is what proves the guest booted on the new disk
     controller and drivers. An IPv4 depends on the guest's network config,
@@ -1355,13 +1358,17 @@ def _wait_guest_agent(
                 log("INFO", f"guest agent not answering yet: {exc}")
             last_error = str(exc)
         else:
+            first_answer = agent_up_at is None
+            if first_answer:
+                agent_up_at = clock()
+                if agent_up is not None:
+                    agent_up.append(agent_up_at)
             ip = extract_guest_ipv4(raw)
             if ip:
                 return ip
             no_v4 = guest_interfaces_without_ipv4(raw)
             link_local = guest_link_local_ipv4s(raw)
-            if agent_up_at is None:
-                agent_up_at = clock()
+            if first_answer:
                 if require_ip:
                     log("INFO", "guest agent is up; waiting for an IPv4 address (worker.require_guest_ipv4)")
                 else:
@@ -2123,6 +2130,7 @@ def stage_driver_check_agent_ip(
 
     hardware_change(r, cfg, job_id, MigrationState.DRIVER_CHECK.value, "power_on", power_on)
 
+    agent_up: list[float] = []
     try:
         ip = _wait_guest_agent(
             r,
@@ -2133,6 +2141,7 @@ def stage_driver_check_agent_ip(
             node,
             vmid,
             cancel_poll=cancel_dc,
+            agent_up=agent_up,
         )
     except TimeoutError as err:
         fail_job(r, cfg, job_id, MigrationState.DRIVER_CHECK.value, err)
@@ -2143,15 +2152,30 @@ def stage_driver_check_agent_ip(
         append_log(r, cfg, job_id, "INFO", MigrationState.DRIVER_CHECK.value, f"guest ip: {ip}")
 
     grace = float(wcfg.get("post_first_boot_agent_grace_sec", 120))
-    append_log(
-        r,
-        cfg,
-        job_id,
-        "INFO",
-        MigrationState.DRIVER_CHECK.value,
-        f"guest agent is up; waiting {grace}s for driver/services stabilization",
-    )
-    _sleep_with_cancel(r, cfg, job_id, MigrationState.DRIVER_CHECK.value, grace)
+    # The stabilization time counts from when the agent first answered, so the
+    # time already spent waiting for an IPv4 is not waited again.
+    up_for = time.monotonic() - agent_up[0] if agent_up else 0.0
+    remaining = max(0.0, grace - up_for)
+    if remaining <= 0:
+        append_log(
+            r,
+            cfg,
+            job_id,
+            "INFO",
+            MigrationState.DRIVER_CHECK.value,
+            f"guest agent has been up {int(up_for)} s (stabilization time {int(grace)} s); no further wait",
+        )
+    else:
+        append_log(
+            r,
+            cfg,
+            job_id,
+            "INFO",
+            MigrationState.DRIVER_CHECK.value,
+            f"guest agent is up; waiting {int(remaining)} s more for driver/services stabilization"
+            f" ({int(grace)} s from first answer)",
+        )
+        _sleep_with_cancel(r, cfg, job_id, MigrationState.DRIVER_CHECK.value, remaining)
     return ip
 
 

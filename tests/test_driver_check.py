@@ -231,3 +231,40 @@ def test_link_local_only_warns_and_continues(logs: list[tuple[str, str]]) -> Non
     assert level == "WARNING"
     assert "no IPv4 address on Ethernet 2" in msg
     assert "only self-assigned 169.254.184.81" in msg
+
+
+def test_agent_up_time_is_recorded_even_when_the_ip_is_there_at_once() -> None:
+    clock = Clock()
+    up: list[float] = []
+    px = FakeProxmox([not_running()], then=WITH_IP)
+    worker._wait_guest_agent(None, _cfg(), "j1", "DRIVER_CHECK", px, "pve", 9005, clock=clock, sleep=clock.sleep, agent_up=up)
+    assert up == [1005.0]
+
+
+def _stage(monkeypatch: pytest.MonkeyPatch, *, up_ago: float, ip: str | None) -> list[float]:
+    """Run the stage with the agent first answering ``up_ago`` seconds before it returns."""
+    slept: list[float] = []
+    monkeypatch.setattr(worker, "hardware_change", lambda *a, **k: None)
+    monkeypatch.setattr(worker.jobstore, "update_fields", lambda *a, **k: None)
+    monkeypatch.setattr(worker, "_sleep_with_cancel", lambda r, cfg, job_id, stage, sec: slept.append(sec))
+    monkeypatch.setattr(worker.time, "monotonic", lambda: 5000.0)
+
+    def wait(*a: Any, agent_up: list[float], **k: Any) -> str | None:
+        agent_up.append(5000.0 - up_ago)
+        return ip
+
+    monkeypatch.setattr(worker, "_wait_guest_agent", wait)
+    worker.stage_driver_check_agent_ip(None, _cfg(post_first_boot_agent_grace_sec=60), None, "j1", "pve", 9005)
+    return slept
+
+
+def test_no_stabilization_wait_after_the_ipv4_grace(monkeypatch: pytest.MonkeyPatch, logs: list[tuple[str, str]]) -> None:
+    # No IPv4: the agent has already been up for the 120 s grace, longer than the 60 s stabilization.
+    assert _stage(monkeypatch, up_ago=125, ip=None) == []
+    assert logs[-1] == ("INFO", "guest agent has been up 125 s (stabilization time 60 s); no further wait")
+
+
+def test_stabilization_waits_only_the_rest(monkeypatch: pytest.MonkeyPatch, logs: list[tuple[str, str]]) -> None:
+    # The IPv4 came 15 s after the agent: 45 s of the 60 s remain.
+    assert _stage(monkeypatch, up_ago=15, ip="10.1.2.3") == [45.0]
+    assert logs[-1] == ("INFO", "guest agent is up; waiting 45 s more for driver/services stabilization (60 s from first answer)")
