@@ -1133,6 +1133,35 @@ def extract_guest_ipv4(agent_payload: Any) -> str | None:
     return None
 
 
+def guest_interfaces_without_ipv4(agent_payload: Any) -> list[str]:
+    """Names of non-loopback interfaces in a network-get-interfaces result that have no IPv4."""
+    data = agent_payload
+    if isinstance(data, dict) and "data" in data:
+        data = data["data"]
+    if isinstance(data, dict) and "result" in data:
+        data = data["result"]
+    if not isinstance(data, list):
+        return []
+    names: list[str] = []
+    for iface in data:
+        if not isinstance(iface, dict):
+            continue
+        name = str(iface.get("name") or "").strip()
+        if not name or name == "lo":
+            continue
+        addrs = iface.get("ip-addresses") or iface.get("ip_addresses") or []
+        has_v4 = any(
+            isinstance(a, dict)
+            and (a.get("ip-address-type") or a.get("ip_address_type")) in (None, "ipv4")
+            and not str(a.get("ip-address") or a.get("ip_address") or "").startswith("127.")
+            and (a.get("ip-address") or a.get("ip_address"))
+            for a in addrs
+        )
+        if not has_v4:
+            names.append(name)
+    return names
+
+
 def _sleep_with_cancel(
     r: redis.Redis,
     cfg: dict[str, Any],
@@ -1151,7 +1180,10 @@ def _sleep_with_cancel(
         time.sleep(min(chunk_sec, end - time.monotonic()))
 
 
-def _wait_guest_agent_ipv4(
+GUEST_AGENT_PROGRESS_SEC = 60.0
+
+
+def _wait_guest_agent(
     r: redis.Redis,
     cfg: dict[str, Any],
     job_id: str,
@@ -1161,17 +1193,34 @@ def _wait_guest_agent_ipv4(
     vmid: int,
     *,
     cancel_poll: tuple[redis.Redis, dict[str, Any], str, str] | None = None,
-    timeout_sec: float | None = None,
-) -> str:
-    """Poll qemu-guest-agent until a non-loopback IPv4 is visible (same semantics as first boot)."""
+    clock: Any = time.monotonic,
+    sleep: Any = time.sleep,
+) -> str | None:
+    """Wait for qemu-guest-agent to answer; return the guest IPv4, or None.
+
+    The agent answering is what proves the guest booted on the new disk
+    controller and drivers. An IPv4 depends on the guest's network config,
+    which a migration often breaks (the VMware NIC becomes virtio and gets a
+    new name), so by default the job waits ``guest_agent_ipv4_grace_sec`` for
+    one and then continues without it. ``require_guest_ipv4: true`` keeps the
+    old rule: no IPv4 before ``guest_agent_ip_timeout_sec`` fails the job.
+    """
     wcfg = cfg["worker"]
     interval = float(wcfg.get("guest_agent_poll_interval_sec", 5))
-    if timeout_sec is not None:
-        timeout = float(timeout_sec)
-    else:
-        timeout = float(wcfg.get("guest_agent_ip_timeout_sec", 1800))
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
+    timeout = float(wcfg.get("guest_agent_ip_timeout_sec", 1800))
+    ip_grace = float(wcfg.get("guest_agent_ipv4_grace_sec", 120))
+    require_ip = bool(wcfg.get("require_guest_ipv4", False))
+
+    def log(level: str, msg: str) -> None:
+        append_log(r, cfg, job_id, level, stage, msg)
+
+    start = clock()
+    deadline = start + timeout
+    last_progress = start
+    agent_up_at: float | None = None
+    last_error = ""
+    no_v4: list[str] = []
+    while True:
         if cancel_poll is not None:
             cr, ccfg, jid, stg = cancel_poll
             check_job_cancelled(cr, ccfg, jid, stg)
@@ -1179,21 +1228,53 @@ def _wait_guest_agent_ipv4(
             check_job_cancelled(r, cfg, job_id, stage)
         try:
             raw = proxmox.nodes(node).qemu(vmid).agent("network-get-interfaces").get()
+        except Exception as exc:
+            if str(exc) != last_error:
+                log("INFO", f"guest agent not answering yet: {exc}")
+            last_error = str(exc)
+        else:
             ip = extract_guest_ipv4(raw)
             if ip:
                 return ip
-        except Exception as exc:
-            append_log(
-                r,
-                cfg,
-                job_id,
+            no_v4 = guest_interfaces_without_ipv4(raw)
+            if agent_up_at is None:
+                agent_up_at = clock()
+                if require_ip:
+                    log("INFO", "guest agent is up; waiting for an IPv4 address (worker.require_guest_ipv4)")
+                else:
+                    log("INFO", f"guest agent is up; waiting up to {int(ip_grace)} s for an IPv4 address")
+
+        now = clock()
+        if agent_up_at is not None and not require_ip and now - agent_up_at >= ip_grace:
+            log(
                 "WARNING",
-                stage,
-                f"guest agent poll: {exc}",
-                exc,
+                "guest agent is up but the guest has no IPv4 address"
+                + (f" on {', '.join(no_v4)}" if no_v4 else "")
+                + ". Its network config probably names the old NIC: VMware NICs (for example ens192)"
+                " are renamed when they become virtio (for example enp6s18). Continuing without a guest IP;"
+                " fix the guest's network config.",
             )
-        time.sleep(interval)
-    raise TimeoutError("No guest IPv4 from qemu-guest-agent before timeout")
+            return None
+        if now >= deadline:
+            if agent_up_at is None:
+                raise TimeoutError(
+                    f"qemu-guest-agent did not answer within {int(timeout)} s"
+                    + (f" (last error: {last_error})" if last_error else "")
+                    + "; check that it is installed and running in the guest"
+                )
+            raise TimeoutError(
+                "No guest IPv4 from qemu-guest-agent before timeout (worker.require_guest_ipv4)"
+                + (f"; no IPv4 on {', '.join(no_v4)}" if no_v4 else "")
+            )
+        if now - last_progress >= GUEST_AGENT_PROGRESS_SEC:
+            last_progress = now
+            waited = int(now - start)
+            if agent_up_at is None:
+                log("INFO", f"still waiting for the guest agent ({waited} s of {int(timeout)} s)")
+            else:
+                where = f" on {', '.join(no_v4)}" if no_v4 else ""
+                log("INFO", f"guest agent is up; no IPv4 yet{where} ({waited} s)")
+        sleep(interval)
 
 
 def _job_int(data: dict[str, str], key: str, default: int) -> int:
@@ -1900,7 +1981,7 @@ def stage_driver_check_agent_ip(
     job_id: str,
     node: str,
     vmid: int,
-) -> str:
+) -> str | None:
     wcfg = cfg["worker"]
     cancel_dc = (r, cfg, job_id, MigrationState.DRIVER_CHECK.value)
 
@@ -1913,7 +1994,7 @@ def stage_driver_check_agent_ip(
     hardware_change(r, cfg, job_id, MigrationState.DRIVER_CHECK.value, "power_on", power_on)
 
     try:
-        ip = _wait_guest_agent_ipv4(
+        ip = _wait_guest_agent(
             r,
             cfg,
             job_id,
@@ -1927,8 +2008,9 @@ def stage_driver_check_agent_ip(
         fail_job(r, cfg, job_id, MigrationState.DRIVER_CHECK.value, err)
         raise MigrationAborted from err
 
-    jobstore.update_fields(cfg, job_id, {"guest_ip": ip, "updated_at": utc_now_iso()})
-    append_log(r, cfg, job_id, "INFO", MigrationState.DRIVER_CHECK.value, f"guest ip: {ip}")
+    if ip:
+        jobstore.update_fields(cfg, job_id, {"guest_ip": ip, "updated_at": utc_now_iso()})
+        append_log(r, cfg, job_id, "INFO", MigrationState.DRIVER_CHECK.value, f"guest ip: {ip}")
 
     grace = float(wcfg.get("post_first_boot_agent_grace_sec", 120))
     append_log(

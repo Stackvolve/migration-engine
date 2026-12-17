@@ -72,6 +72,10 @@ Nothing to do. An unreachable vCenter no longer freezes the dashboard:
 - After a failed connect, the guest list and `/health` skip vCenter for 60 seconds and list guests from the ESXi storage on Proxmox. **Test connection**, the onboarding check and enqueue always try again; changed credentials are tried at once.
 - An action that needs vCenter answers **503** with the reason instead of 500.
 
+### DRIVER_CHECK: the guest agent answering is enough
+
+2.x failed a job when the guest had no IPv4 address within `worker.guest_agent_ip_timeout_sec` (30 minutes by default), even though the guest booted fine. Now the job passes once qemu-guest-agent answers, waits `worker.guest_agent_ipv4_grace_sec` (default 120) for an IPv4, and otherwise completes with a warning and no guest IP. The job log shows progress every minute while it waits. To keep the 2.x rule, set `worker.require_guest_ipv4: true`.
+
 ### SATA_BOOT is now PREPARE_BOOT
 
 The stage between the disk import and the first boot is renamed. It never booted on SATA in the direct-SCSI flow: it takes the pre-boot snapshot, sets memory and cores, the `scsi0` flags, the virtio NIC and the boot order. A job stored as `SATA_BOOT` (for example interrupted during the upgrade) continues as `PREPARE_BOOT`. Scripts that match on the state name need the new one. The unused settings `worker.pre_scsi_swap_scratch_disk_size` and `worker.post_scsi_swap_guest_agent_timeout_sec` are gone from the example config; leaving them in your config does no harm.

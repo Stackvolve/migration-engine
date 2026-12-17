@@ -144,6 +144,11 @@ class WorkerConfig(BaseModel):
     on_restart: Literal["resume", "fail"] = "resume"
     # How long a job claim or import permit lasts without renewal by its worker.
     claim_lease_sec: int = Field(default=90, ge=15, le=3600)
+    # DRIVER_CHECK passes once qemu-guest-agent answers; then wait this long for
+    # an IPv4 and continue without one (app.worker._wait_guest_agent).
+    guest_agent_ipv4_grace_sec: int = Field(default=120, ge=0, le=86400)
+    # true: no IPv4 before guest_agent_ip_timeout_sec fails the job (the 2.x rule).
+    require_guest_ipv4: bool = False
 
 
 class MigrationEngineConfig(BaseModel):
