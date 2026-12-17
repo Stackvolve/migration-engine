@@ -63,6 +63,15 @@ Nothing to do for existing installs: the dashboard password still signs in, now 
 - Started and stopped migrations and changed settings go to the audit log (**Audit** page, `GET /audit`).
 - Add-on packages (for example the Enterprise add-on) load at startup in the API and the worker; see [EXTENSIONS.md](EXTENSIONS.md). With none installed nothing changes. `MIGRATION_ENGINE_EXTENSIONS=none` turns installed add-ons off. `GET /version` now includes `edition`.
 
+### vCenter time limit
+
+Nothing to do. An unreachable vCenter no longer freezes the dashboard:
+
+- Each vCenter connect and reply waits at most `vmware.timeout_sec` (default 15, 3 to 600). Raise it only for a slow vCenter with a very large inventory.
+- `CHANGE_ME` or `user@example.local` left in the `vmware:` section counts as not configured, so vCenter is not contacted at all.
+- After a failed connect, the guest list and `/health` skip vCenter for 60 seconds and list guests from the ESXi storage on Proxmox. **Test connection**, the onboarding check and enqueue always try again; changed credentials are tried at once.
+- An action that needs vCenter answers **503** with the reason instead of 500.
+
 ### Troubleshooting
 
 - **`import from Redis failed ... will be retried at the next start`**: the api or worker couldn't reach Redis. Fix `redis.url`, then restart the api, or run `docker compose exec api python -m app.db import-redis`.

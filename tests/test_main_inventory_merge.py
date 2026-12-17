@@ -9,7 +9,7 @@ import pytest
 
 
 @contextmanager
-def _fake_vc(_cfg: dict[str, Any]) -> Iterator[Any]:
+def _fake_vc(_cfg: dict[str, Any], **_kw: Any) -> Iterator[Any]:
     yield object()
 
 
@@ -98,7 +98,7 @@ def test_inventory_merge_falls_back_to_pve_on_vcenter_error(monkeypatch: pytest.
     monkeypatch.setattr(main.ui_module, "vmware_credentials_configured", lambda cfg: True)
 
     @contextmanager
-    def _boom(_cfg: dict[str, Any]) -> Iterator[Any]:
+    def _boom(_cfg: dict[str, Any], **_kw: Any) -> Iterator[Any]:
         raise OSError("vCenter unreachable")
         yield  # pragma: no cover
 

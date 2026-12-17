@@ -14,10 +14,9 @@ from typing import Any, Iterator
 import yaml
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
-from pyVim.connect import Disconnect, SmartConnect
 from proxmoxer import ProxmoxAPI
 
-from app import audit
+from app import audit, vcenter
 from app.auth import (
     SETTINGS_EDIT,
     SETTINGS_VIEW,
@@ -281,18 +280,17 @@ def auth_gate(request: Request) -> dict[str, Any]:
 
 
 def vmware_credentials_configured(cfg: dict[str, Any]) -> bool:
-    """True when host, user, and password are all non-empty (user intends to use vCenter)."""
-    vc = cfg.get("vmware") or {}
-    return all(str(vc.get(k) or "").strip() for k in ("host", "user", "password"))
+    """True when host, user and password are set and are not example placeholders."""
+    return vcenter.is_configured(cfg.get("vmware"))
 
 
-def _verify_vmware_saved(cfg: dict[str, Any]) -> tuple[bool, str]:
+def _verify_vmware_saved(cfg: dict[str, Any], *, skip_recent_failure: bool = False) -> tuple[bool, str]:
     vc = cfg.get("vmware") or {}
     for k in ("host", "user", "password"):
         if not (str(vc.get(k) or "").strip()):
             return False, f"vmware.{k} is missing (save credentials first)"
     try:
-        with _vc_from_dict(vc) as si:
+        with _vc_from_dict(vc, skip_recent_failure=skip_recent_failure) as si:
             _ = si.RetrieveContent().rootFolder.name
         return True, "vCenter reachable"
     except Exception as exc:
@@ -321,7 +319,7 @@ def health_vmware_component(cfg: dict[str, Any]) -> dict[str, Any]:
     """Optional; failures do not fail overall /health status."""
     if not vmware_credentials_configured(cfg):
         return {"ok": True, "detail": "not configured (optional)", "optional": True}
-    ok, msg = _verify_vmware_saved(cfg)
+    ok, msg = _verify_vmware_saved(cfg, skip_recent_failure=True)
     return {"ok": ok, "detail": msg, "optional": True}
 
 
@@ -480,18 +478,10 @@ def put_credentials(request: Request, body: CredentialsPut) -> dict[str, str]:
 
 
 @contextmanager
-def _vc_from_dict(vc: dict[str, Any]) -> Iterator[Any]:
-    si = SmartConnect(
-        host=vc["host"],
-        user=vc["user"],
-        pwd=vc["password"],
-        port=int(vc.get("port", 443)),
-        disableSslCertValidation=bool(vc.get("insecure", False)),
-    )
-    try:
+def _vc_from_dict(vc: dict[str, Any], *, skip_recent_failure: bool = False) -> Iterator[Any]:
+    """vCenter session bounded by ``vmware.timeout_sec``; see ``app.vcenter``."""
+    with vcenter.connect(vc, skip_recent_failure=skip_recent_failure) as si:
         yield si
-    finally:
-        Disconnect(si)
 
 
 def _proxmox_from_dict(p: dict[str, Any]) -> ProxmoxAPI:

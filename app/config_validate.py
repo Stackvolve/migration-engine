@@ -117,6 +117,8 @@ class VmwareConfig(BaseModel):
     user: str = ""
     password: str = ""
     insecure: bool = False
+    # Seconds to wait for vCenter to connect and for each reply (app.vcenter).
+    timeout_sec: int = Field(default=15, ge=3, le=600)
 
 
 class ProxmoxConfig(BaseModel):
