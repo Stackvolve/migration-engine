@@ -98,7 +98,13 @@ worker:
   job_thread_pool_size: 24
   max_concurrent_imports: 3
   guest_agent_poll_interval_sec: 5
+  # DRIVER_CHECK: how long to wait for qemu-guest-agent to answer after first boot.
   guest_agent_ip_timeout_sec: 1800
+  # Once the agent answers, wait this long for a guest IPv4, then continue without
+  # one (the guest's network config may name the old VMware NIC).
+  # guest_agent_ipv4_grace_sec: 120
+  # true: fail the job when no IPv4 shows up before guest_agent_ip_timeout_sec.
+  # require_guest_ipv4: false
   shutdown_timeout_sec: 300
   task_poll_interval_sec: 2
   vm_shutdown_max_attempts: 24
