@@ -19,6 +19,8 @@ vmware:
   user: "user@example.local"
   password: "CHANGE_ME"
   insecure: true
+  # Seconds to wait for vCenter to connect and for each reply (3–600).
+  # timeout_sec: 15
 proxmox:
   host: "10.0.0.2"
   port: 8006

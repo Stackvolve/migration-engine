@@ -25,11 +25,10 @@ from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
-from pyVim.connect import Disconnect, SmartConnect
 from pyVmomi import vim
 from starlette.middleware.sessions import SessionMiddleware
 
-from app import audit, db, jobstore
+from app import audit, db, jobstore, vcenter
 from app import extensions as extensions_module
 from app import ui as ui_module
 from app.pve_safety import validate_job_vmid_and_storage
@@ -109,19 +108,10 @@ def redis_client() -> redis.Redis:
 
 
 @contextmanager
-def vcenter_connection(cfg: dict[str, Any]) -> Iterator[Any]:
-    vc = cfg["vmware"]
-    si = SmartConnect(
-        host=vc["host"],
-        user=vc["user"],
-        pwd=vc["password"],
-        port=int(vc.get("port", 443)),
-        disableSslCertValidation=bool(vc.get("insecure", False)),
-    )
-    try:
+def vcenter_connection(cfg: dict[str, Any], *, skip_recent_failure: bool = False) -> Iterator[Any]:
+    """vCenter session bounded by ``vmware.timeout_sec``; see ``app.vcenter``."""
+    with vcenter.connect(cfg["vmware"], skip_recent_failure=skip_recent_failure) as si:
         yield si
-    finally:
-        Disconnect(si)
 
 
 def iter_virtual_machines(si: Any) -> Iterator[vim.VirtualMachine]:
@@ -622,6 +612,13 @@ app.add_middleware(
     max_age=14 * 24 * 3600,
 )
 
+
+@app.exception_handler(vcenter.VCenterError)
+async def _vcenter_unreachable(_request: Request, exc: vcenter.VCenterError) -> JSONResponse:
+    """An unreachable vCenter is a dependency outage, not a server bug."""
+    return JSONResponse(status_code=503, content={"detail": str(exc)})
+
+
 # Every route declares its permission with ``requires`` (see app.auth);
 # tests/test_permissions.py fails when one does not.
 api = APIRouter()
@@ -824,7 +821,7 @@ def _vm_inventory_merge(cfg: dict[str, Any]) -> list[dict[str, Any]]:
         return sorted(by_lower.values(), key=lambda x: x["name"].lower())
 
     try:
-        with vcenter_connection(cfg) as si:
+        with vcenter_connection(cfg, skip_recent_failure=True) as si:
             for vm in iter_virtual_machines(si):
                 s = vm_to_summary(vm)
                 lk = s["name"].lower()
