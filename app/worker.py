@@ -13,6 +13,7 @@ worker crashed or was killed) are handled by ``recover_interrupted_jobs`` (``wor
 from __future__ import annotations
 
 import ipaddress
+import json
 import logging
 import os
 import re
@@ -25,6 +26,7 @@ import traceback
 import uuid
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable
 
@@ -32,7 +34,7 @@ import redis
 import yaml
 from proxmoxer import ProxmoxAPI
 
-from app import jobstore
+from app import jobstore, source_hardware
 from app.pve_safety import validate_job_vmid_and_storage
 from app.states import MigrationState
 
@@ -738,13 +740,14 @@ def wait_proxmox_disk_import_quiescent(
     resp: Any,
     *,
     cancel_poll: tuple[redis.Redis, dict[str, Any], str, str] | None,
+    slot: str = "scsi0",
 ) -> None:
     """
     ``import-from`` can keep reading from ESXi after ``config.post`` returns. Some PVE builds omit
     a task UPID in the API response, so ``wait_if_async`` returns immediately while the copy still
     runs — which would release our Redis ESXi import permit too early and allow overlapping imports
-    from the same bucket. Wait until the VM is not locked and the OS disk line (``scsi0`` in current
-    flow; legacy ``sata0`` in older jobs) no longer contains
+    from the same bucket. Wait until the VM is not locked and the line of the disk being copied (``slot``;
+    for the OS disk also the legacy ``sata0`` of older jobs) no longer contains
     ``import-from`` (stable across two polls when no UPID was seen).
     """
     had_upid = bool(task_upid_from_response(resp))
@@ -757,7 +760,7 @@ def wait_proxmox_disk_import_quiescent(
             cr, ccfg, jid, stg = cancel_poll
             check_job_cancelled(cr, ccfg, jid, stg)
         cfg_now = get_qemu_config(proxmox, node, vmid)
-        disk_line = (cfg_now.get("scsi0") or cfg_now.get("sata0") or "").strip()
+        disk_line = (cfg_now.get(slot) or (cfg_now.get("sata0") if slot == "scsi0" else "") or "").strip()
         if not disk_line:
             idle_streak = 0
             time.sleep(poll)
@@ -786,7 +789,7 @@ def wait_proxmox_disk_import_quiescent(
                 "INFO",
                 stage,
                 "Proxmox import-from had no task UPID in the API response; "
-                "waiting until VM locks clear and scsi0/sata0 no longer references import-from "
+                f"waiting until VM locks clear and {slot} no longer references import-from "
                 "before releasing the ESXi import permit.",
             )
             warned = True
@@ -1701,13 +1704,14 @@ def stage_import_vmdk_scsi0(
     firmware: str = "uefi",
     guest_profile: str = "windows",
     enable_vtpm: bool = True,
+    extra_disks: list[dict[str, Any]] | None = None,
 ) -> None:
+    """Create the VM and copy its disks: the boot disk to scsi0, ``extra_disks`` to scsi1 and up."""
     p = cfg["proxmox"]
     fw = _normalize_firmware(firmware) or "uefi"
     profile = _normalize_guest_profile(guest_profile) or "windows"
     ostype = _ostype_for_profile(cfg, profile)
     bios = "ovmf" if fw == "uefi" else "seabios"
-    disk_fmt = _import_disk_format(p, vmdk_path)
     cancel_imp = (r, cfg, job_id, MigrationState.IMPORTING.value)
 
     def create_shell() -> None:
@@ -1747,30 +1751,31 @@ def stage_import_vmdk_scsi0(
         create_shell,
     )
 
-    scsi_spec = f"{storage}:0,import-from={vmdk_path},format={disk_fmt}"
-
-    def attach_import() -> None:
+    def attach_import(slot: str, source: str) -> None:
+        disk_fmt = _import_disk_format(p, source)
+        spec = f"{storage}:0,import-from={source},format={disk_fmt}"
         append_log(
             r,
             cfg,
             job_id,
             "INFO",
             MigrationState.IMPORTING.value,
-            f"import_vmdk_to_scsi0 spec: scsi0={scsi_spec}",
+            f"import_vmdk_to_{slot} spec: {slot}={spec}",
         )
-        resp = proxmox.nodes(node).qemu(vmid).config.post(scsi0=scsi_spec, boot="order=scsi0")
-        log.info("PVE config.post(scsi0=...) response type=%s value=%r", type(resp).__name__, resp)
-        pve_check_api_response(resp, "import vmdk to scsi0")
+        boot = {"boot": "order=scsi0"} if slot == "scsi0" else {}
+        resp = proxmox.nodes(node).qemu(vmid).config.post(**{slot: spec}, **boot)
+        log.info("PVE config.post(%s=...) response type=%s value=%r", slot, type(resp).__name__, resp)
+        pve_check_api_response(resp, f"import vmdk to {slot}")
         wait_if_async(proxmox, cfg, node, resp, cancel_poll=cancel_imp)
         cfg_now = get_qemu_config(proxmox, node, vmid)
-        if not (cfg_now.get("scsi0") or "").strip():
+        if not (cfg_now.get(slot) or "").strip():
             src_hint = (
                 "ESXi URI wrong or ESXi storage not linked in PVE"
-                if str(vmdk_path).lower().startswith("esxi:")
-                else f"file missing on the PVE node at {vmdk_path!r}"
+                if source_hardware.is_esxi_path(source)
+                else f"file missing on the PVE node at {source!r}"
             )
             raise RuntimeError(
-                "scsi0 is still empty after import. Common causes: (1) "
+                f"{slot} is still empty after import. Common causes: (1) "
                 + src_hint
                 + "; (2) import_disk_format incompatible "
                 f"(effective format={disk_fmt!r}; for .vmdk use vmdk or qcow2); "
@@ -1787,9 +1792,29 @@ def stage_import_vmdk_scsi0(
             vmid,
             resp,
             cancel_poll=cancel_imp,
+            slot=slot,
         )
 
-    hardware_change(r, cfg, job_id, MigrationState.IMPORTING.value, "import_vmdk_to_scsi0", attach_import)
+    sources = [vmdk_path, *(str(d["volid"]) for d in extra_disks or [])]
+    for number, source in enumerate(sources):
+        slot = f"scsi{number}"
+        if len(sources) > 1:
+            append_log(
+                r,
+                cfg,
+                job_id,
+                "INFO",
+                MigrationState.IMPORTING.value,
+                f"copying disk {number + 1} of {len(sources)} to {slot}: {source}",
+            )
+        hardware_change(
+            r,
+            cfg,
+            job_id,
+            MigrationState.IMPORTING.value,
+            f"import_vmdk_to_{slot}",
+            partial(attach_import, slot, source),
+        )
     ensure_firmware_devices(
         r,
         cfg,
@@ -1933,6 +1958,7 @@ def stage_prepare_boot(
     qemu_cpu_preset: str | None,
     vlan_override: str | None,
     take_snapshot: bool,
+    extra_disk_count: int = 0,
 ) -> None:
     cancel_prep = (r, cfg, job_id, MigrationState.PREPARE_BOOT.value)
     net0_spec = _build_proxmox_net0_spec(cfg, vlan_override=vlan_override)
@@ -1994,13 +2020,13 @@ def stage_prepare_boot(
         pre_first_boot_guest_resources,
     )
 
-    def enforce_scsi0_performance_flags() -> None:
+    def enforce_disk_performance_flags(slot: str) -> None:
         cfg_live = get_qemu_config(proxmox, node, vmid)
-        scsi0 = (cfg_live.get("scsi0") or "").strip()
-        if not scsi0:
-            raise RuntimeError("scsi0 missing in VM config before performance option tuning")
+        line = (cfg_live.get(slot) or "").strip()
+        if not line:
+            raise RuntimeError(f"{slot} missing in VM config before performance option tuning")
         tuned = _disk_line_merge_options(
-            scsi0,
+            line,
             {
                 "ssd": "1",
                 "iothread": "1",
@@ -2014,20 +2040,21 @@ def stage_prepare_boot(
             job_id,
             "INFO",
             MigrationState.PREPARE_BOOT.value,
-            "scsi0 performance flags: ssd=1, iothread=1, discard=on, aio=native",
+            f"{slot} performance flags: ssd=1, iothread=1, discard=on, aio=native",
         )
-        resp = proxmox.nodes(node).qemu(vmid).config.post(scsi0=tuned, boot="order=scsi0")
-        pve_check_api_response(resp, "apply scsi0 performance flags")
+        resp = proxmox.nodes(node).qemu(vmid).config.post(**{slot: tuned}, boot="order=scsi0")
+        pve_check_api_response(resp, f"apply {slot} performance flags")
         wait_if_async(proxmox, cfg, node, resp, cancel_poll=cancel_prep)
 
-    hardware_change(
-        r,
-        cfg,
-        job_id,
-        MigrationState.PREPARE_BOOT.value,
-        "enforce_scsi0_perf_flags",
-        enforce_scsi0_performance_flags,
-    )
+    for number in range(extra_disk_count + 1):
+        hardware_change(
+            r,
+            cfg,
+            job_id,
+            MigrationState.PREPARE_BOOT.value,
+            f"enforce_scsi{number}_perf_flags",
+            partial(enforce_disk_performance_flags, f"scsi{number}"),
+        )
 
     preset_key = _qemu_cpu_preset_from_job(qemu_cpu_preset, cfg)
     if preset_key:
@@ -2179,6 +2206,63 @@ def stage_driver_check_agent_ip(
     return ip
 
 
+def _add_source_warning(r: redis.Redis, cfg: dict[str, Any], job_id: str, message: str) -> None:
+    """Log a warning about the source VM and keep it on the job, so it still shows when the job is done."""
+    append_log(r, cfg, job_id, "WARNING", MigrationState.IMPORTING.value, message)
+    known = source_hardware.job_warnings(jobstore.get(cfg, job_id))
+    if message not in known:
+        jobstore.update_fields(cfg, job_id, {"source_warnings": json.dumps([*known, message])})
+
+
+def plan_extra_disks(r: redis.Redis, cfg: dict[str, Any], job_id: str, data: dict[str, str]) -> list[dict[str, Any]]:
+    """Which disks to copy besides the boot disk. Says so on the job when one can't be copied or checked."""
+    boot_path = data["vmdk_path_on_node"]
+    disks = source_hardware.job_disks(data)
+    for known in source_hardware.job_warnings(data):
+        append_log(r, cfg, job_id, "WARNING", MigrationState.IMPORTING.value, known)
+    if disks is None:
+        _add_source_warning(
+            r,
+            cfg,
+            job_id,
+            "Proxmox did not report the disks of the source VM, so only the boot disk is copied. "
+            "If the VM has more disks, copy them by hand before you use it.",
+        )
+        return []
+    if not source_hardware.is_esxi_path(boot_path):
+        if len(disks) > 1:
+            listed = ", ".join(str(d["volid"]) for d in disks)
+            _add_source_warning(
+                r,
+                cfg,
+                job_id,
+                f"the source VM has {len(disks)} disks ({listed}), but only {boot_path} is copied in this import "
+                "mode. Copy the others by hand before you use the VM.",
+            )
+        extra = []
+    else:
+        extra = source_hardware.extra_disks(boot_path, disks)
+        other = source_hardware.other_storage(boot_path, disks)
+        if other:
+            _add_source_warning(
+                r,
+                cfg,
+                job_id,
+                f"the disk list was read from storage {other!r}, but the boot disk is on "
+                f"{source_hardware.storage_id(boot_path)!r}. If both hold a VM with this name, check its disks.",
+            )
+    cards = _job_int(data, "source_network_cards", 1)
+    if cards > 1:
+        _add_source_warning(
+            r,
+            cfg,
+            job_id,
+            f"the source VM has {cards} network cards; only the first one is set up. "
+            "Add the others in Proxmox on the right bridge and VLAN.",
+        )
+    return extra
+
+
 def _finish_migration_success(
     r: redis.Redis,
     cfg: dict[str, Any],
@@ -2299,6 +2383,11 @@ def process_job(
                     enable_vtpm=enable_vtpm,
                 )
             else:
+                try:
+                    extra_disks = plan_extra_disks(r, cfg, job_id, data)
+                except source_hardware.DiskPlanError as exc:
+                    fail_job(r, cfg, job_id, MigrationState.IMPORTING.value, exc)
+                    raise MigrationAborted from exc
                 bucket = resolve_esxi_import_permit_bucket(cfg, vmdk_path)
                 permit_held = False
                 if bucket:
@@ -2395,7 +2484,9 @@ def process_job(
                         firmware=firmware,
                         guest_profile=guest_profile,
                         enable_vtpm=enable_vtpm,
+                        extra_disks=extra_disks,
                     )
+                    jobstore.update_fields(cfg, job_id, {"extra_disks_copied": str(len(extra_disks))})
                     import_done = True
                 finally:
                     if not import_done:
@@ -2454,6 +2545,7 @@ def process_job(
                 qemu_cpu_preset,
                 vlan_override,
                 take_snapshot,
+                extra_disk_count=_job_int(data, "extra_disks_copied", 0),
             )
             set_state(r, cfg, job_id, MigrationState.DRIVER_CHECK)
 
