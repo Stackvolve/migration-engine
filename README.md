@@ -129,6 +129,21 @@ Reference guide used by the team for this prep workflow:
 
 If a source VM still has a VMware snapshot, its base VMDK (`vmname.vmdk`) is frozen at the moment the snapshot was taken and the current data lives in a delta chain (`vmname-000001.vmdk`, …). To avoid silently importing stale, snapshot-time data, the tool **refuses** to import a guest whose datastore folder still contains snapshot delta files. Delete/consolidate all snapshots in vSphere, then retry.
 
+### Disks and network cards
+
+The engine copies **every disk** of the source VM that Proxmox reports (its `import-metadata` for the guest's `.vmx`): the boot disk to `scsi0`, the others to `scsi1`, `scsi2` and so on, one after the other under the same import permit. The job fails if one of them can't be copied. The Migrate dialog shows the number of disks per VM, and the job keeps the list.
+
+Check these by hand:
+
+- **Proxmox did not report the disks** (the `.vmx` is not on a linked ESXi storage, or reading it failed): only the boot disk is copied. The dialog and the job say so.
+- **`import_mode: nfs` and file paths on the node**: only the VMDK at that path is copied. The job lists the disks that are not.
+- **Disks Proxmox can't find** (for example on a datastore it can't see) are missing from its list, so the engine can't warn about them. Compare the number of disks in the dialog with vSphere.
+- **A VM with a snapshot** is refused here too, when Proxmox reports a snapshot file as its disk.
+- **Several network cards**: only `net0` is set up. The job warns; add the others in Proxmox on the right bridge and VLAN.
+- **Windows Server may show the extra disks as offline** after the first boot (its default for disks it has not seen before on a shared bus). Bring them online in Disk Management.
+
+A source VM that was still running when the job was created is not refused, but gets a warning: shut it down before its disks are copied.
+
 ## Scope notes
 
 - Core migration path focuses on disk import and bootability on Proxmox with the prepared guest.

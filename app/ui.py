@@ -16,7 +16,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 from proxmoxer import ProxmoxAPI
 
-from app import audit, vcenter
+from app import audit, source_hardware, vcenter
 from app.auth import (
     SETTINGS_EDIT,
     SETTINGS_VIEW,
@@ -1376,18 +1376,14 @@ def _hints_from_import_metadata(meta: dict[str, Any], cfg: dict[str, Any]) -> di
     )
     ostype = str(create.get("ostype") or "").strip()
     profile = _guest_profile_from_ostype(ostype)
-    warnings: list[str] = []
     raw_warn = meta.get("warnings") or meta.get("warn") or []
-    if isinstance(raw_warn, list):
-        for w in raw_warn:
-            if isinstance(w, str) and w.strip():
-                warnings.append(w.strip())
-            elif isinstance(w, dict):
-                msg = str(w.get("message") or w.get("key") or w).strip()
-                if msg:
-                    warnings.append(msg)
-    elif isinstance(raw_warn, str) and raw_warn.strip():
-        warnings.append(raw_warn.strip())
+    if not isinstance(raw_warn, list):
+        raw_warn = [raw_warn]
+    warnings = [text for text in (source_hardware.warning_text(w) for w in raw_warn) if text]
+    warnings += [
+        f"disk {name} of the source VM is not copied: Proxmox describes it in a way this version does not know"
+        for name in source_hardware.unread_disks(meta)
+    ]
 
     if not firmware:
         firmware = _normalize_firmware_hint(str(px.get("default_firmware") or "")) or "uefi"
@@ -1404,6 +1400,8 @@ def _hints_from_import_metadata(meta: dict[str, Any], cfg: dict[str, Any]) -> di
         "memory_mb": memory_mb,
         "cores": cores,
         "ostype": ostype or None,
+        "disks": source_hardware.disks_from_metadata(meta),
+        "network_cards": source_hardware.network_cards_from_metadata(meta),
         "warnings": warnings,
         "source": "import-metadata",
     }
@@ -1422,6 +1420,8 @@ def _default_guest_import_hints(cfg: dict[str, Any]) -> dict[str, Any]:
         "memory_mb": memory_mb,
         "cores": cores,
         "ostype": None,
+        "disks": None,
+        "network_cards": None,
         "warnings": [],
         "source": "config-default",
     }

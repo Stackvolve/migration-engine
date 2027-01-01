@@ -114,6 +114,8 @@
       padding: 0.5rem 1rem; font-weight: 500; font-size: 0.875rem;
     }
     #nav-extensions.hidden { display: none; }
+    .job-detail-warnings { color: var(--warn); font-size: 0.85rem; margin: 0.5rem 0; padding-left: 1.2rem; }
+    .mig-res-note { font-size: 0.8rem; color: var(--warn); text-align: left; padding-bottom: 0.6rem; position: sticky; left: 0; width: min(44rem, calc(100vw - 6rem)); }
     .hint { font-size: 0.8rem; color: var(--muted); margin-top: -0.35rem; margin-bottom: 0.75rem; }
     .inline { display: flex; align-items: center; gap: 0.5rem; margin-bottom: 0.75rem; }
     nav.actions a.nav, nav.actions button.nav {
@@ -754,7 +756,7 @@
       </div>
 
       <div id="migrate-modal" class="modal-backdrop" aria-hidden="true">
-        <div class="modal" role="dialog" aria-labelledby="migrate-modal-title">
+        <div class="modal wide" role="dialog" aria-labelledby="migrate-modal-title">
           <h3 id="migrate-modal-title">Migrate to Proxmox</h3>
           <p class="hint" id="migrate-modal-summary"></p>
           <div id="mig-modal-loading" role="status" aria-live="polite">
@@ -776,13 +778,14 @@
           <input id="mig-storage-manual" placeholder="Used if dropdown is empty or listing failed" />
           <label style="margin-top: 0.5rem">Per-VM memory, CPU &amp; VLAN</label>
           <p class="hint" id="mig-resources-hint" style="margin-top: 0.25rem">
-            Memory and cores are prefilled from Proxmox VMX import-metadata when available (else config defaults). VLAN is never taken from the VMX — set it per VM here (empty = untagged).
+            All disks that Proxmox reports for the source VM are copied. Memory and cores are prefilled from Proxmox VMX import-metadata when available (else config defaults). VLAN is never taken from the VMX — set it per VM here (empty = untagged).
           </p>
           <div id="mig-resources-matrix-wrap" style="margin-top: 0.5rem; overflow-x: auto">
             <table class="data" id="mig-resources-matrix" style="width: 100%; font-size: 0.9rem">
               <thead>
                 <tr>
                   <th>VM</th>
+                  <th>Disks</th>
                   <th>Memory (MB)</th>
                   <th>Cores</th>
                   <th>VLAN</th>
@@ -871,6 +874,7 @@
           <p class="job-detail-meta" id="job-detail-meta"></p>
           <div id="job-detail-timeline" class="job-tl-row" aria-label="State timeline"></div>
           <div id="job-detail-error" class="job-detail-error hidden"></div>
+          <ul id="job-detail-warnings" class="job-detail-warnings hidden"></ul>
           <p class="hint" style="margin: 0.35rem 0 0.25rem">Log tail (auto-refreshes while this panel is open)</p>
           <pre class="log-pre" id="job-detail-log-pre"></pre>
           <div class="actions">
@@ -1234,6 +1238,24 @@
       });
     }
 
+    function sourceDisksLabel(hint) {
+      const disks = Array.isArray(hint.disks) ? hint.disks : null;
+      if (!disks) return "unknown";
+      const bytes = disks.reduce((sum, d) => sum + (Number(d.size) || 0), 0);
+      return disks.length + (bytes ? " (" + (bytes / 1073741824).toFixed(0) + " GiB)" : "");
+    }
+
+    function sourceNotes(hint) {
+      const notes = (hint.warnings || []).slice();
+      if (!Array.isArray(hint.disks)) {
+        notes.unshift("Proxmox did not report the disks: only the boot disk is copied. Check for more disks.");
+      }
+      if (hint.network_cards > 1) {
+        notes.push(hint.network_cards + " network cards: only the first one is set up. Add the others in Proxmox.");
+      }
+      return notes;
+    }
+
     function renderResourcesMatrix(names, byName) {
       const tbody = document.getElementById("mig-resources-matrix-body");
       if (!tbody) return;
@@ -1254,6 +1276,9 @@
           "<td>" +
           escapeHtml(name) +
           "</td>" +
+          '<td style="white-space:nowrap">' +
+          escapeHtml(sourceDisksLabel(h)) +
+          "</td>" +
           '<td><input type="number" class="mig-res-ram" min="512" step="1" value="' +
           escapeAttr(String(mem)) +
           '" style="width:6.5rem" /></td>' +
@@ -1267,6 +1292,13 @@
           escapeHtml(String(source)) +
           "</td>";
         tbody.appendChild(tr);
+        const notes = sourceNotes(h);
+        if (notes.length) {
+          const noteRow = document.createElement("tr");
+          noteRow.innerHTML =
+            '<td colspan="6"><div class="mig-res-note">' + notes.map((n) => escapeHtml(n)).join("<br />") + "</div></td>";
+          tbody.appendChild(noteRow);
+        }
       });
       bindResourceMatrixInputGuards(tbody);
     }
@@ -1735,6 +1767,9 @@
         "import_activity_status: " + (j.import_activity_status || ""),
         "import_parallelism_summary: " + (j.import_parallelism_summary || ""),
         "import_parallelism_detail: " + (j.import_parallelism_detail || ""),
+        "source_disks: " + (Array.isArray(j.source_disks) ? j.source_disks.map((d) => d.volid).join(", ") : "unknown"),
+        "source_network_cards: " + (j.source_network_cards == null ? "" : j.source_network_cards),
+        "source_warnings: " + (j.source_warnings || []).join(" | "),
         err ? "error:\n" + err : "error:",
       ].join("\n");
     }
@@ -1830,6 +1865,7 @@
           (j.state || "—") +
           " · snapshot " +
           snapshotLabel +
+          (Array.isArray(j.source_disks) ? " · source disks " + j.source_disks.length : "") +
           (j.updated_at ? " · updated " + String(j.updated_at).replace("T", " ").slice(0, 19) : "") +
           (qsum ? " · " + qsum : "");
         metaEl.title = qdet || "";
@@ -1842,6 +1878,10 @@
           errEl.textContent = "";
           errEl.classList.add("hidden");
         }
+        const warnEl = document.getElementById("job-detail-warnings");
+        const notes = j.source_warnings || [];
+        warnEl.innerHTML = notes.map((n) => "<li>" + escapeHtml(n) + "</li>").join("");
+        warnEl.classList.toggle("hidden", !notes.length);
         const terminal = ["COMPLETED", "FAILED", "CANCELLED"].indexOf(j.state) >= 0;
         stopBtn.classList.toggle("hidden", terminal);
         const lines = await api("/jobs/" + encodeURIComponent(jobDetailJobId) + "/log?limit=200");

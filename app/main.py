@@ -28,7 +28,7 @@ from pydantic import BaseModel, Field
 from pyVmomi import vim
 from starlette.middleware.sessions import SessionMiddleware
 
-from app import audit, db, jobstore, vcenter
+from app import audit, db, jobstore, source_hardware, vcenter
 from app import extensions as extensions_module
 from app import ui as ui_module
 from app.pve_safety import validate_job_vmid_and_storage
@@ -528,6 +528,13 @@ class JobRecord(BaseModel):
     import_permit_bucket: str | None = None
     import_activity_status: str | None = None
     job_kind: str | None = None
+    source_disks: list[dict[str, Any]] | None = Field(
+        default=None, description="Disks of the source VM as Proxmox reported them; null when not known"
+    )
+    source_network_cards: int | None = None
+    source_warnings: list[str] = Field(
+        default_factory=list, description="What to check on this VM: reported by Proxmox or found during the job"
+    )
 
 
 class VCenterEnqueueFilters(BaseModel):
@@ -1123,6 +1130,8 @@ def _create_job(body: CreateJobRequest) -> JobRecord:
         body_enable_vtpm=body.enable_vtpm,
     )
     mapping.update(_firmware_fields_to_mapping(fw, prof, vtpm))
+    if not use_preimported:
+        mapping.update(source_hardware.job_fields(hints.get(body.vm_name)))
     if body.qemu_cpu_preset is not None:
         mapping["qemu_cpu_preset"] = body.qemu_cpu_preset
     jobstore.update_fields(cfg, job_id, mapping)
@@ -1272,6 +1281,7 @@ def _migrate_selected(body: MigrateSelectedRequest) -> dict[str, Any]:
             "import_mode": import_mode,
             "take_snapshot": "1" if body.take_snapshot else "0",
             **_firmware_fields_to_mapping(fw, prof, vtpm),
+            **source_hardware.job_fields(hint),
         }
         if import_mode == "nfs" and nfs_template:
             mapping["nfs_vmdk_path_template"] = nfs_template
@@ -1473,6 +1483,7 @@ def _enqueue_from_vcenter(body: VCenterEnqueueRequest) -> dict[str, Any]:
                 firmware_mode="importer",
             )
             mapping.update(_firmware_fields_to_mapping(fw, prof, vtpm))
+            mapping.update(source_hardware.job_fields(vc_hints.get(vm.name)))
             jobstore.update_fields(cfg, job_id, mapping)
             r.rpush(cfg["redis"]["queue_key"], job_id)
             active_by_lower[vm.name.lower()] = {
@@ -1703,6 +1714,9 @@ def _hash_to_record(data: dict[str, str]) -> JobRecord:
         import_permit_state=(data.get("import_permit_state") or "").strip() or None,
         import_permit_bucket=(data.get("import_permit_bucket") or "").strip() or None,
         job_kind=(data.get("job_kind") or "").strip() or None,
+        source_disks=source_hardware.job_disks(data),
+        source_network_cards=_optional_int(data, "source_network_cards"),
+        source_warnings=source_hardware.job_warnings(data),
     )
 
 
