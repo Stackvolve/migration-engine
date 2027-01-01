@@ -108,10 +108,44 @@ def test_disks_are_never_taken_from_another_host_than_the_boot_disk() -> None:
 def test_a_storage_name_ending_in_esxi_is_a_storage() -> None:
     boot = "lab-esxi:dc/ds1/app01/app01.vmdk"
     assert source_hardware.storage_id(boot) == "lab-esxi"
-    assert source_hardware.storage_id("esxi:dc/ds1/app01/app01.vmdk") == ""
     assert source_hardware.extra_disks(boot, _disks(boot, "lab-esxi:dc/ds1/app01/app01_1.vmdk"))[0][
         "volid"
     ] == "lab-esxi:dc/ds1/app01/app01_1.vmdk"
+
+
+def test_a_same_named_vm_in_another_folder_is_not_taken() -> None:
+    other = _disks("sh12:dc/ds2/app01/app01.vmdk", "sh12:dc/ds2/app01/app01_1.vmdk")
+    with pytest.raises(source_hardware.DiskPlanError, match="is not one of them"):
+        source_hardware.extra_disks(BOOT, other)
+
+
+def test_a_storage_named_esxi_is_told_apart() -> None:
+    mine = "esxi:dc/ds1/app01/app01.vmdk"
+    assert source_hardware.other_storage(BOOT, _disks(mine)) == "esxi"
+    assert source_hardware.other_storage(mine, _disks(BOOT)) == "sh12"
+    named = _disks(mine, "esxi:dc/ds1/app01/app01_1.vmdk")
+    assert [d["volid"] for d in source_hardware.extra_disks(BOOT, named)] == [DATA1]
+
+
+def test_short_listing_form_is_the_same_disk() -> None:
+    got = source_hardware.extra_disks("esxi:ds1/app01/app01.vmdk", _disks(BOOT, DATA1))
+    assert [d["volid"] for d in got] == [DATA1]
+
+
+def test_a_snapshot_disk_is_refused_even_alone() -> None:
+    with pytest.raises(source_hardware.DiskPlanError, match="snapshot"):
+        source_hardware.extra_disks(BOOT, _disks("sh12:dc/ds1/app01/app01-000001.vmdk"))
+
+
+@pytest.mark.parametrize("path", ["/mnt/a/app01.vmdk", "nfs:import/app01.vmdk", "nfs:100/vm-100-disk-0.qcow2"])
+def test_files_and_file_storages_are_not_esxi_paths(path: str) -> None:
+    assert not source_hardware.is_esxi_path(path)
+
+
+def test_unknown_disk_entries_are_named(ui_module: Any) -> None:
+    meta = {"disks": {"scsi0": BOOT, "nvme0": {"volid": DATA1}, "scsi1": {"size": 5}, "efidisk0": 1}}
+    warnings = ui_module._hints_from_import_metadata(meta, {"proxmox": {}})["warnings"]
+    assert [w.split()[1] for w in warnings] == ["nvme0", "scsi1"]
 
 
 # --- the job ---------------------------------------------------------------------
@@ -227,6 +261,17 @@ def test_job_says_when_the_disks_are_not_known(monkeypatch: pytest.MonkeyPatch) 
     assert vm.imports == [("scsi0", BOOT)]
     (note,) = source_hardware.job_warnings(got)
     assert "only the boot disk is copied" in note
+
+
+@pytest.mark.parametrize(
+    ("reported", "words"),
+    [((), "no disks"), (("sh12:dc/ds1/x/x.vmdk",), "this job copies"), ((DATA1, BOOT), "not the first disk")],
+)
+def test_an_odd_boot_disk_is_mentioned(monkeypatch: pytest.MonkeyPatch, reported: tuple[str, ...], words: str) -> None:
+    got = _run(monkeypatch, FakeVm(), **_source(*reported))
+    assert got["state"] == "COMPLETED", got.get("error")
+    (note,) = source_hardware.job_warnings(got)
+    assert words in note
 
 
 def test_file_path_import_lists_the_disks_it_leaves_out(monkeypatch: pytest.MonkeyPatch) -> None:

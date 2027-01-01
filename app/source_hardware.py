@@ -16,6 +16,9 @@ MAX_EXTRA_DISKS = 30
 
 _BUS_ORDER = {"scsi": 0, "sata": 1, "ide": 2, "virtio": 3}
 _DISK_KEY = re.compile(r"(scsi|sata|ide|virtio)(\d+)")
+# Entries that are not disks of the source VM: the engine makes its own.
+_NOT_A_DISK = re.compile(r"(efidisk|tpmstate)\d+")
+_SNAPSHOT_FILE = re.compile(r"-\d{6}\.vmdk$", re.IGNORECASE)
 _NET_KEY = re.compile(r"net\d+")
 
 _WARNING_TEXT = {
@@ -84,6 +87,15 @@ def disks_from_metadata(meta: dict[str, Any]) -> list[dict[str, Any]] | None:
     return [row[2] for row in found]
 
 
+def unread_disks(meta: dict[str, Any]) -> list[str]:
+    """Disk entries this module can't use, so a new kind of entry is never dropped in silence."""
+    raw = meta.get("disks")
+    if not isinstance(raw, dict):
+        return []
+    read = {d["source"] for d in disks_from_metadata(meta) or []}
+    return sorted(str(k) for k in raw if str(k) not in read and not _NOT_A_DISK.fullmatch(str(k)))
+
+
 def network_cards_from_metadata(meta: dict[str, Any]) -> int | None:
     raw = meta.get("net")
     if not isinstance(raw, dict):
@@ -130,17 +142,24 @@ def job_warnings(data: dict[str, str]) -> list[str]:
 
 
 def is_esxi_path(path: str) -> bool:
-    """``esxi:dc/ds/vm/vm.vmdk`` or ``<storage>:dc/ds/vm/vm.vmdk``, not a file path on the node."""
-    head, sep, _tail = (path or "").strip().partition(":")
-    return bool(sep) and bool(head) and "/" not in head
+    """``esxi:dc/ds/vm/vm.vmdk`` or ``<storage>:dc/ds/vm/vm.vmdk``.
+
+    Not a file path on the node, and not a volume of a file storage, such as
+    ``nfs:import/vm.vmdk`` or ``nfs:100/vm-100-disk-0.qcow2``.
+    """
+    head, _sep, rest = (path or "").strip().partition(":")
+    if not head or "/" in head:
+        return False
+    return head.lower() == "esxi" or rest.strip("/").count("/") >= 2
 
 
 def storage_id(path: str) -> str:
-    """The Proxmox storage in ``<storage>:dc/...``; empty for ``esxi:...`` (names none) and file paths."""
-    head, _sep, rest = (path or "").strip().partition(":")
-    if not is_esxi_path(path) or head.lower() == "esxi" or rest.lower().startswith("esxi:"):
-        return ""
-    return head
+    """The storage in ``<storage>:dc/...``; empty for a file path.
+
+    ``esxi`` can be a storage of that name or the prefix of an ``esxi:`` path
+    that names no storage.
+    """
+    return (path or "").strip().partition(":")[0] if is_esxi_path(path) else ""
 
 
 def other_storage(boot_path: str, disks: list[dict[str, Any]] | None) -> str:
@@ -157,26 +176,66 @@ def _tail(path: str) -> str:
     return re.sub(r"^esxi:", "", rest, flags=re.IGNORECASE).strip("/")
 
 
-def _find_boot_disk(boot_path: str, disks: list[dict[str, Any]]) -> int | None:
+def _is_short_form(want: str, tail: str) -> bool:
+    """``ds/vm/vm.vmdk`` or ``dc/vm/vm.vmdk`` for ``dc/ds/vm/vm.vmdk``, as some Proxmox listings have it."""
+    short, full = want.lower().split("/"), tail.lower().split("/")
+    return len(short) == 3 and len(full) == 4 and short[1:] == full[2:] and short[0] in full[:2]
+
+
+def find_boot_disk(boot_path: str, disks: list[dict[str, Any]]) -> int | None:
+    """Which reported disk the job's boot disk is.
+
+    The same file name in another folder or datastore is not enough: that can
+    be another VM with the same name.
+    """
     want = _tail(boot_path)
     tails = [_tail(str(d["volid"])) for d in disks]
-    # Exact first: VMware file systems tell upper and lower case apart.
-    for norm in (lambda s: s, str.lower, lambda s: s.lower().rsplit("/", 1)[-1]):
-        hits = [i for i, tail in enumerate(tails) if norm(tail) == norm(want)]
+    same = (
+        lambda tail: tail == want,  # first: VMware file systems tell upper and lower case apart
+        lambda tail: tail.lower() == want.lower(),
+        lambda tail: _is_short_form(want, tail),
+    )
+    for test in same:
+        hits = [i for i, tail in enumerate(tails) if test(tail)]
         if len(hits) == 1:
             return hits[0]
     return None
+
+
+def boot_disk_note(boot_path: str, disks: list[dict[str, Any]]) -> str:
+    """What to check about the boot disk, or an empty string."""
+    if not disks:
+        return "Proxmox reports no disks for the source VM. Check that the copied boot disk is the right one."
+    boot = find_boot_disk(boot_path, disks)
+    if boot is None:
+        return (
+            f"Proxmox reports {disks[0]['volid']} as the disk of the source VM, but this job copies {boot_path}. "
+            "Check that it is the right disk."
+        )
+    if boot > 0:
+        return (
+            f"the boot disk of this job, {boot_path}, is not the first disk of the source VM "
+            f"({disks[0]['volid']}). If the VM does not start, check the boot order."
+        )
+    return ""
 
 
 def extra_disks(boot_path: str, disks: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
     """The disks to copy besides the boot disk, in order.
 
     Raises DiskPlanError when the VM has several disks and the boot disk is not
-    one of them, or when there are more than Proxmox has slots for.
+    one of them, when it has a VMware snapshot, or when there are more disks
+    than Proxmox has slots for.
     """
+    snapshot = next((str(d["volid"]) for d in disks or [] if _SNAPSHOT_FILE.search(str(d["volid"]))), "")
+    if snapshot:
+        raise DiskPlanError(
+            f"the source VM runs on a VMware snapshot ({snapshot}), so its base disk is out of date. "
+            "Nothing was copied. Remove or consolidate all snapshots, then run it again."
+        )
     if not disks or len(disks) < 2:
         return []
-    boot = _find_boot_disk(boot_path, disks)
+    boot = find_boot_disk(boot_path, disks)
     if boot is None:
         names = ", ".join(str(d["volid"]) for d in disks)
         raise DiskPlanError(
@@ -184,7 +243,7 @@ def extra_disks(boot_path: str, disks: list[dict[str, Any]] | None) -> list[dict
             "is not one of them. Nothing was copied. Set the boot disk with vmdk_path_on_node (POST /jobs)."
         )
     extra = [d for i, d in enumerate(disks) if i != boot]
-    if other_storage(boot_path, disks):
+    if other_storage(boot_path, disks) and storage_id(boot_path).lower() != "esxi":
         # Two linked hosts can hold a VM with the same name. Never mix their disks:
         # take all of them from where the boot disk is, and fail if one isn't there.
         sid = storage_id(boot_path)

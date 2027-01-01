@@ -138,6 +138,7 @@ Check these by hand:
 - **Proxmox did not report the disks** (the `.vmx` is not on a linked ESXi storage, or reading it failed): only the boot disk is copied. The dialog and the job say so.
 - **`import_mode: nfs` and file paths on the node**: only the VMDK at that path is copied. The job lists the disks that are not.
 - **Disks Proxmox can't find** (for example on a datastore it can't see) are missing from its list, so the engine can't warn about them. Compare the number of disks in the dialog with vSphere.
+- **A VM with a snapshot** is refused here too, when Proxmox reports a snapshot file as its disk.
 - **Several network cards**: only `net0` is set up. The job warns; add the others in Proxmox on the right bridge and VLAN.
 - **Windows Server may show the extra disks as offline** after the first boot (its default for disks it has not seen before on a shared bus). Bring them online in Disk Management.
 

@@ -2242,6 +2242,9 @@ def plan_extra_disks(r: redis.Redis, cfg: dict[str, Any], job_id: str, data: dic
         extra = []
     else:
         extra = source_hardware.extra_disks(boot_path, disks)
+        note = source_hardware.boot_disk_note(boot_path, disks)
+        if note:
+            _add_source_warning(r, cfg, job_id, note)
         other = source_hardware.other_storage(boot_path, disks)
         if other:
             _add_source_warning(

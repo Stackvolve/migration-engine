@@ -1380,6 +1380,10 @@ def _hints_from_import_metadata(meta: dict[str, Any], cfg: dict[str, Any]) -> di
     if not isinstance(raw_warn, list):
         raw_warn = [raw_warn]
     warnings = [text for text in (source_hardware.warning_text(w) for w in raw_warn) if text]
+    warnings += [
+        f"disk {name} of the source VM is not copied: Proxmox describes it in a way this version does not know"
+        for name in source_hardware.unread_disks(meta)
+    ]
 
     if not firmware:
         firmware = _normalize_firmware_hint(str(px.get("default_firmware") or "")) or "uefi"
